@@ -821,8 +821,21 @@ def _all_tasks(detail: dict[str, Any]) -> list[tuple[dict[str, Any], dict[str, A
     return [(col, task) for col in _columns_of(detail) for task in col.get("tasks") or []]
 
 
+def _previous_keys(detail: dict[str, Any]) -> list[str]:
+    """Los prefijos que tuvo el tablero (FNV-371): «FNV-308» sigue llevando a su tarjeta aunque el
+    tablero se llame ahora XYZ. Un backend anterior no los manda: entonces no hay ninguno."""
+    keys = detail.get("previous_keys") or []
+    return [str(k).upper() for k in keys if isinstance(k, str) and k]
+
+
+def _old_card_keys(detail: dict[str, Any], task: dict[str, Any]) -> list[str]:
+    seq = task.get("seq")
+    return [f"{k}-{seq}" for k in _previous_keys(detail)] if seq is not None else []
+
+
 def _locate_task(detail: dict[str, Any], task: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Una tarjeta por id, por clave («FNV-308», sin distinguir mayúsculas) o por su número («308»)."""
+    """Una tarjeta por id, por clave («FNV-308», sin distinguir mayúsculas), por una clave vieja del
+    tablero (si cambió de prefijo) o por su número («308»)."""
     wanted = task.strip()
     number = wanted.rsplit("-", 1)[-1].lstrip("#")
     prefix = wanted.rsplit("-", 1)[0].upper() if "-" in wanted else ""
@@ -830,13 +843,15 @@ def _locate_task(detail: dict[str, Any], task: str) -> tuple[dict[str, Any], dic
     for col, item in _all_tasks(detail):
         if str(item.get("id")) == wanted:
             return col, item
-    if number.isdigit() and prefix in ("", board_key):
+    if number.isdigit() and prefix in ("", board_key, *_previous_keys(detail)):
         for col, item in _all_tasks(detail):
             if str(item.get("seq")) == number:
                 return col, item
+    antes = _previous_keys(detail)
     raise FoundryError(
         f"No hay ninguna tarjeta «{task}» en este tablero ({detail.get('title')}, clave "
-        f"{detail.get('key')}). Búscala con `search_tasks`."
+        f"{detail.get('key')}{', antes ' + ', '.join(antes) if antes else ''}). "
+        "Búscala con `search_tasks`."
     )
 
 
@@ -908,7 +923,8 @@ async def search_tasks(
     """Busca tarjetas de un tablero; una línea por tarjeta (id, key, title, column, category,
     issue_type, priority, labels).
 
-    `text`: en título, descripción o clave, sin distinguir acentos ni mayúsculas. `labels`: con TODAS
+    `text`: en título, descripción o clave (también las viejas, si el tablero cambió de prefijo), sin
+    distinguir acentos ni mayúsculas. `labels`: con TODAS
     estas. `issue_type`: epic|historia|tarea|bug|incidencia|subtarea. `column`: solo esa (nombre o
     id); sin ella se miran `todo` e `in_progress`, e `include_done=True` añade las de cierre.
     `limit`: 25 por omisión; `total` dice cuántas coincidían.
@@ -928,7 +944,10 @@ async def search_tasks(
         elif col.get("category") == "done" and not include_done:
             continue
         key = _card_key(board_key, item) or ""
-        haystack = _norm(f"{key} {item.get('title') or ''} {item.get('description') or ''}")
+        old_keys = " ".join(_old_card_keys(data, item))
+        haystack = _norm(
+            f"{key} {old_keys} {item.get('title') or ''} {item.get('description') or ''}"
+        )
         if needle and needle not in haystack:
             continue
         if wanted_labels and not wanted_labels <= {_norm(n) for n in _label_names(item)}:

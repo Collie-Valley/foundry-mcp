@@ -58,6 +58,7 @@ class BoardReadingTests(IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         client = MagicMock()
         client.get_initiative = AsyncMock(side_effect=lambda _id: copy.deepcopy(BOARD))
+        self._client = client
         self._patch = patch("foundry_mcp.server._prepare", return_value=client)
         self._patch.start()
         self.ctx: Any = object()
@@ -132,6 +133,33 @@ class BoardReadingTests(IsolatedAsyncioTestCase):
             with self.subTest(ref=ref), self.assertRaises(FoundryError) as err:
                 await server.get_task(self.ctx, "b1", ref)
             self.assertIn("search_tasks", str(err.exception))
+
+    async def test_get_task_by_an_old_key_after_the_board_changed_prefix(self) -> None:
+        """FNV-371: el tablero pasó de FNV a XYZ (y antes fue ABC). La API manda `previous_keys`."""
+        renamed = copy.deepcopy(BOARD)
+        renamed["key"] = "XYZ"
+        renamed["previous_keys"] = ["FNV", "ABC"]
+        self._client.get_initiative = AsyncMock(side_effect=lambda _id: copy.deepcopy(renamed))
+        for ref in ("XYZ-2", "FNV-2", "fnv-2", "ABC-2", "2"):
+            with self.subTest(ref=ref):
+                task = await server.get_task(self.ctx, "b1", ref)
+                self.assertEqual(task["key"], "XYZ-2")  # siempre con la clave de hoy
+        with self.assertRaises(FoundryError) as err:
+            await server.get_task(self.ctx, "b1", "OTRO-2")
+        self.assertIn("antes FNV, ABC", str(err.exception))
+
+    async def test_search_by_an_old_key(self) -> None:
+        renamed = copy.deepcopy(BOARD)
+        renamed["key"] = "XYZ"
+        renamed["previous_keys"] = ["FNV"]
+        self._client.get_initiative = AsyncMock(side_effect=lambda _id: copy.deepcopy(renamed))
+        by_old = await server.search_tasks(self.ctx, "b1", text="fnv-4")
+        self.assertEqual([t["key"] for t in by_old["tasks"]], ["XYZ-4"])
+
+    async def test_a_backend_without_previous_keys_still_works(self) -> None:
+        # El backend de antes no manda `previous_keys`: el prefijo de hoy y el número bastan.
+        task = await server.get_task(self.ctx, "b1", "FNV-2")
+        self.assertEqual(task["key"], "FNV-2")
 
     # ── search_tasks ───────────────────────────────────────────────────────────
     async def test_find_by_text_ignores_accents_and_skips_done(self) -> None:
