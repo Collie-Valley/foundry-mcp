@@ -12,6 +12,7 @@ import re
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from typing import Any, cast
+from urllib.parse import unquote
 
 import httpx
 from mcp.server.mcpserver.exceptions import ToolError
@@ -827,11 +828,35 @@ def _signed_download_error(r: httpx.Response) -> str:
 
 
 def _filename_from_disposition(value: str | None) -> str | None:
-    """Extrae el nombre de archivo de un header Content-Disposition (`… filename="foo.png"`)."""
+    """Extrae el nombre de archivo de un header Content-Disposition.
+
+    Foundry manda dos (`… filename="reunin.md"; filename*=UTF-8''reuni%C3%B3n.md`): `filename*`
+    lleva el nombre real en UTF-8 (RFC 6266) y `filename`, un respaldo ASCII sin tildes para los
+    clientes viejos. Se prefiere `filename*`; si no viene o no se puede leer, el respaldo. Antes
+    solo se leía el respaldo, y «reunión.md» llegaba como «reunin.md» (FNV-508).
+    """
     if not value:
         return None
-    quoted = re.search(r'filename="([^"]+)"', value)  # forma que emite el backend
+    extended = re.search(r"filename\*\s*=\s*([^;]+)", value, re.IGNORECASE)
+    if extended:
+        name = _decode_ext_value(extended.group(1))
+        if name:
+            return name
+    quoted = re.search(r'filename\s*=\s*"([^"]+)"', value, re.IGNORECASE)
     if quoted:
         return quoted.group(1)
-    bare = re.search(r"filename=([^;]+)", value)
+    bare = re.search(r"filename\s*=\s*([^;]+)", value, re.IGNORECASE)
     return bare.group(1).strip() if bare else None
+
+
+def _decode_ext_value(raw: str) -> str | None:
+    """Lee un valor extendido de RFC 5987 (`charset'idioma'texto%XX`); `None` si no se puede."""
+    parts = raw.strip().strip('"').split("'", 2)
+    if len(parts) != 3:
+        return None
+    charset, _language, encoded = parts
+    try:
+        name = unquote(encoded, encoding=charset or "utf-8", errors="strict")
+    except (LookupError, UnicodeDecodeError):  # un charset que no existe o bytes que no son de él
+        return None
+    return name.strip() or None
