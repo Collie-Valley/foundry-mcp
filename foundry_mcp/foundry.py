@@ -602,16 +602,58 @@ class FoundryClient:
 
         Usa `_req` (no `_json`): el endpoint sirve bytes crudos con el `content_type` real en el
         header, no JSON. El backend valida que el adjunto pertenezca a la tarea (404 si no).
+
+        Desde el ADR-0021 de Foundry hay dos respuestas (FNV-494). Un adjunto de antes, aún sin
+        migrar, llega con sus bytes, como siempre. Uno del almacén de objetos llega como un `302` a
+        una URL firmada que dura 5 minutos (R2, o `/api/v1/files/_local/…` con el almacén local), y
+        los bytes, con su tipo y su nombre, los da esa URL. httpx no sigue redirecciones por
+        omisión: antes se leía el cuerpo vacío del `302`.
         """
         r = await self._req(
             "GET",
             f"/initiatives/{initiative_id}/tasks/{task_id}/attachments/{attachment_id}",
         )
+        if 300 <= r.status_code < 400:
+            r = await self._download_signed(r)
         content_type = (
             r.headers.get("content-type") or "application/octet-stream"
         ).split(";")[0].strip()
         filename = _filename_from_disposition(r.headers.get("content-disposition")) or attachment_id
         return r.content, content_type, filename
+
+    async def _download_signed(self, redirect: httpx.Response) -> httpx.Response:
+        """Baja los bytes de la URL firmada a la que apunta un `302` de Foundry.
+
+        Se sigue a mano, no con `follow_redirects`, para que la segunda petición salga sin las
+        cabeceras de `_req`: ni el `Authorization` de Foundry ni las `X-Foundry-Agent-*`. La URL ya
+        lleva su permiso; R2 rechaza una petición con dos firmas (la suya y un `Bearer`), y el
+        token de Foundry no tiene por qué salir de Foundry. Una ruta (el almacén local) se resuelve
+        contra la dirección de Foundry, no contra la base de la API.
+
+        La URL no sale en ningún mensaje de error: mientras no caduca, es una credencial.
+        """
+        location = redirect.headers.get("location")
+        if not location:
+            raise FoundryError(
+                f"Foundry respondió {redirect.status_code} sin decir de dónde bajar el adjunto "
+                "(falta la cabecera `Location`)."
+            )
+        url = redirect.request.url.join(location)
+        try:
+            r = await self._c.get(url)
+        except httpx.TimeoutException as e:
+            raise FoundryError(
+                f"El almacén de archivos ({url.host}) no respondió a tiempo al bajar el adjunto: "
+                f"{type(e).__name__}."
+            ) from e
+        except httpx.HTTPError as e:
+            raise FoundryError(
+                f"No se pudo bajar el adjunto del almacén de archivos ({url.host}): "
+                f"{type(e).__name__}."
+            ) from e
+        if not r.is_success:
+            raise FoundryError(_signed_download_error(r))
+        return r
 
     async def add_task_attachment(
         self,
@@ -752,6 +794,36 @@ def _error_message(r: httpx.Response) -> str:
     }.get(r.status_code, "")
     tail = f" — {hint}" if hint else ""
     return f"Foundry API {r.status_code}: {detail}{tail}"
+
+
+def _signed_download_error(r: httpx.Response) -> str:
+    """El fallo al bajar de una URL firmada, contado como lo que es (FNV-494).
+
+    No vale `_error_message`: un 403 aquí no es un rol de Foundry, sino una URL que no vale o ya
+    caducó. El motivo lo da el almacén: R2 lo manda en XML (`<Message>`) y el almacén local, en el
+    `detail` de FastAPI. La URL no se repite: mientras no caduca, es una credencial.
+    """
+    text = (r.text or "").strip()
+    reason: Any = None
+    xml = re.search(r"<Message>(.*?)</Message>", text, re.DOTALL)
+    if xml:
+        reason = xml.group(1).strip()
+    else:
+        try:
+            body = r.json()
+            reason = body.get("detail") if isinstance(body, dict) else body
+        except ValueError:  # ni XML ni JSON
+            reason = text[:200]
+    said = f" ({reason})" if reason else ""
+    where = f"el almacén de archivos ({r.request.url.host}) respondió {r.status_code}{said}"
+    if r.status_code in (401, 403):
+        return (
+            f"No se pudo bajar el adjunto: su URL firmada no vale o ya caducó (duran 5 minutos); "
+            f"{where}. Vuelve a llamar a `read_task_attachment`: cada llamada pide una nueva."
+        )
+    if r.status_code == 404:
+        return f"No se pudo bajar el adjunto: el archivo ya no está en el almacén; {where}."
+    return f"No se pudo bajar el adjunto: {where}."
 
 
 def _filename_from_disposition(value: str | None) -> str | None:
