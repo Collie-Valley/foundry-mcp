@@ -2438,14 +2438,31 @@ async def delete_note(
 @mcp.tool(annotations=CREA)
 async def link_notes(ctx: Ctx, from_document_id: str, to_document_id: str) -> dict[str, Any]:
     """Enlaza dos notas: añade al final de la de origen un [[wikilink]] visible a la de destino,
-    que es lo que alimenta los backlinks y el mapa del Área.
+    que es lo que alimenta los backlinks y el mapa del Área. Si el vínculo no llega a crearse,
+    falla y lo dice.
     """
+    if from_document_id == to_document_id:
+        raise FoundryError("Una nota no se enlaza consigo misma: elige otra nota de destino.")
     client = _prepare(ctx)
     target = await client.get_document(to_document_id)
     title = str(target.get("document", {}).get("title") or "").strip()
     if not title:
         raise FoundryError("La nota destino no tiene título: ponle uno antes de enlazarla.")
-    result = await client.write_document(from_document_id, f"Ver [[{title}]]", "append")
+    texto = f"Ver [[{title}]]"
+    result = await client.write_document(from_document_id, texto, "append")
+    # FNV-555: escribir el texto no es crear el vínculo. Lo crea el servidor si resuelve el
+    # [[título]] a esta nota, y si no lo resuelve no avisa: se mira antes de decir que enlazó.
+    backlinks = await client.document_backlinks(to_document_id)
+    if not any(
+        str(b.get("document_id")) == from_document_id and b.get("kind") == "wikilink"
+        for b in backlinks
+    ):
+        raise FoundryError(
+            f"Escribí «{texto}» al final de la nota de origen, pero el vínculo no se creó: la "
+            "nota destino no lo recibe en `get_note_backlinks`. Suele ser que las dos notas no "
+            "están en la misma Área, que otra nota se llama igual o que el título lleva un "
+            "corchete sin cerrar. La línea sí quedó escrita: quítala con `write_note` si sobra."
+        )
     return {**result, "linked_to": title}
 
 
