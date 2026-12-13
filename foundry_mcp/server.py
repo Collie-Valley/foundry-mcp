@@ -125,7 +125,9 @@ mcp = MCPServer(
         "`whoami(agent_model=...)`: el servidor lo recuerda y lo pone en todo lo que hagas en la "
         "sesión. Todo lo que escribes queda marcado como de IA (procedencia `ia`): no firmes los "
         "textos. Lo que escribe exige rol colaborador o dueño: el backend valida permisos por rol. "
-        "Los gates humanos (`review_*`) son decisión de una persona: úsalos solo si te lo piden."
+        "Los gates humanos (`review_*`) son decisión de una persona: úsalos solo si te lo piden. "
+        "Las Novedades (lo que ven todos en Inicio › Novedades) se escriben con `write_novedad` y "
+        "quedan «Para publicar»: publicarlas lo confirma una persona."
     ),
 )
 
@@ -2552,6 +2554,318 @@ async def get_task_notes(ctx: Ctx, task_id: str) -> dict[str, Any]:
     }
 
 
+# ── Novedades: lo que ven todos en Inicio › Novedades (FNV-562) ──────────────
+#
+# Se escribían a mano en la Consola web. El agente las redacta y las deja «Para publicar», pero
+# publicarlas y retirarlas lo confirma una persona: es lo único del MCP que leen todos los que usan
+# Foundry, no solo un equipo. Por eso, al revés que en los borrados, sin diálogo no se publica.
+
+NOVEDAD_TAGS = ("nuevo", "mejora", "arreglo")
+_CLASES = {"nuevo": "Nuevo", "mejora": "Mejora", "arreglo": "Arreglo"}
+_ESTADOS = {"propuesta": "en «Para publicar»", "publicada": "publicada", "retirada": "retirada"}
+# Cómo se llama cada grupo aquí (como en la Consola) y cómo lo manda la API.
+_GRUPOS = (("para_publicar", "proposals"), ("publicadas", "published"), ("retiradas", "retired"))
+# Cuánto texto se enseña: una línea en el listado, que se pide entero cada vez, y en la pregunta lo
+# bastante para saber qué se publica sin convertir el diálogo en la página entera.
+_EXTRACTO = 160
+_TEXTO_AL_PUBLICAR = 700
+_TEXTO_AL_RETIRAR = 240
+
+_SOLO_CONTENIDO = (
+    "Las Novedades solo las escriben y publican quienes tienen en la Consola de Foundry el rol "
+    "Dueño o Contenido, y {motivo}. No se ha tocado nada."
+)
+_PARA_PUBLICAR = (
+    "Queda en «Para publicar»: aún no la ve nadie. Para que la vean todos, publícala con "
+    "`publish_novedad` (pregunta antes a la persona) o desde la Consola (Contenido › Novedades)."
+)
+_SIN_AREA = (
+    "Foundry no tiene configurada el Área del proyecto, de cuyos tableros salen las tarjetas que "
+    "cuenta cada Novedad: hasta que lo esté, un agente no puede escribirlas. Lo configura quien "
+    "administra Foundry."
+)
+_SIN_TARJETAS = (
+    "«{title}» no cuenta ninguna tarjeta, y esas solo las publica o retira una persona, desde la "
+    "Consola (Contenido › Novedades)."
+)
+_NO_PUBLICA_SIN_PREGUNTAR = (
+    "Una Novedad no se publica sin que una persona lo confirme, y este cliente no sabe preguntar: "
+    "sigue en «Para publicar», sin que la vea nadie. Publícala desde la Consola (Contenido › "
+    "Novedades) o desde un cliente que pregunte (Claude Code o Codex)."
+)
+_NO_RETIRA_SIN_PREGUNTAR = (
+    "Una Novedad no se retira sin que una persona lo confirme, y este cliente no sabe preguntar: "
+    "sigue publicada. Retírala desde la Consola (Contenido › Novedades) o desde un cliente que "
+    "pregunte (Claude Code o Codex)."
+)
+
+
+class PublicarForm(Formulario):
+    """Lo que se le pregunta a la persona antes de publicar una Novedad (FNV-562)."""
+
+    confirmar: bool = Field(
+        default=False, description="Sí, publícala: la verán todos. Se puede retirar después."
+    )
+
+
+class RetirarForm(Formulario):
+    """Lo que se le pregunta a la persona antes de retirar una Novedad publicada (FNV-562)."""
+
+    confirmar: bool = Field(default=False, description="Sí, retírala: deja de verse, pero no se borra.")
+
+
+async def _exigir_contenido(client: FoundryClient) -> None:
+    """Que la cuenta escriba en «contenido» de la Consola, antes de tocar nada.
+
+    El backend también lo valida: esto es para decirlo claro (su 403 se leía como un rol de Área)
+    y, al publicar y retirar, para no preguntarle a una persona por algo que su cuenta no puede.
+    """
+    try:
+        consola = await client.console_me()
+    except FoundryError as e:
+        if e.status == 403:
+            motivo = "esta cuenta no tiene acceso a la Consola"
+            raise FoundryError(_SOLO_CONTENIDO.format(motivo=motivo)) from e
+        raise
+    secciones: list[dict[str, Any]] = consola.get("sections") or []
+    if not any(s.get("section") == "contenido" and s.get("write") for s in secciones):
+        motivo = f"esta cuenta entra en ella con el rol «{consola.get('role')}», que no las escribe"
+        raise FoundryError(_SOLO_CONTENIDO.format(motivo=motivo))
+
+
+def _recortar(texto: str, limite: int) -> str:
+    """El texto hasta `limite` caracteres, cortado entre dos palabras y con «…» si sigue."""
+    texto = texto.strip()
+    if len(texto) <= limite:
+        return texto
+    corte = texto[:limite]
+    hueco = max(corte.rfind(" "), corte.rfind("\n"))
+    return f"{(corte[:hueco] if hueco > limite // 2 else corte).rstrip()} …"
+
+
+def _resumen_novedad(n: dict[str, Any], *, extracto: bool = False) -> dict[str, Any]:
+    """Una Novedad sin su texto entero: con decenas publicadas, el texto es casi todo el peso."""
+    resumen: dict[str, Any] = {
+        "id": str(n.get("id")),
+        "title": n.get("title"),
+        "tag": n.get("tag"),
+        "status": n.get("status"),
+        "source": n.get("source"),
+        "task_keys": [e.get("key") for e in n.get("entregas") or []],
+        "created_at": n.get("created_at"),
+        "updated_at": n.get("updated_at"),
+        "published_at": n.get("published_at"),
+    }
+    if extracto:
+        resumen["extracto"] = _recortar(" ".join(str(n.get("body") or "").split()), _EXTRACTO)
+    return resumen
+
+
+def _claves_de_tarjeta(task_keys: list[str]) -> list[str]:
+    """Las claves como las escribe el tablero («fnv-555 » → «FNV-555»), sin repetir."""
+    claves = list(dict.fromkeys(k.strip().upper() for k in task_keys if k.strip()))
+    if not claves:
+        raise FoundryError(
+            "Faltan `task_keys`: las tarjetas del proyecto que cuenta la Novedad (p. ej. «FNV-555»). "
+            "Desde un agente son obligatorias."
+        )
+    if len(claves) > 50:
+        raise FoundryError(f"Son {len(claves)} tarjetas y el tope es 50: seguramente son varias Novedades.")
+    return claves
+
+
+def _validar_novedad(title: str | None, body: str | None) -> None:
+    """Los topes del backend, dichos antes de mandar nada (su 422 llega como una lista de errores)."""
+    if title is not None and not 1 <= len(title.strip()) <= 140:
+        raise FoundryError(f"El título va de 1 a 140 caracteres, y este tiene {len(title.strip())}.")
+    if body is not None and len(body) > 20_000:
+        raise FoundryError(f"El texto pasa del tope de 20 000 caracteres: tiene {len(body)}.")
+
+
+async def _leer_novedad(client: FoundryClient, novedad_id: str) -> dict[str, Any]:
+    todas = await client.list_novedades()
+    for _, grupo in _GRUPOS:
+        for n in todas.get(grupo) or []:
+            if str(n.get("id")) == novedad_id:
+                return dict(n)
+    raise FoundryError(f"No hay ninguna Novedad con id {novedad_id}: míralas con `list_novedades`.")
+
+
+def _pregunta_novedad(n: dict[str, Any], pregunta: str, limite: int) -> str:
+    """La Novedad como la va a ver (o a dejar de ver) todo el mundo: título, clase y texto."""
+    datos = [f"«{n.get('title')}»", _CLASES.get(str(n.get("tag")), "sin clase")]
+    if n.get("status") == "publicada" and n.get("published_at"):
+        datos.append(f"publicada el {str(n['published_at'])[:10]}")
+    claves = [str(e.get("key")) for e in n.get("entregas") or []]
+    if claves:
+        datos.append(f"cuenta {_enumerar(claves)}")
+    texto = _recortar(str(n.get("body") or ""), limite)
+    return f"{pregunta}\n\n{' · '.join(datos)}\n\n{texto}".rstrip()
+
+
+def _exigir_confirmacion(confirmacion: ElicitationResult[Any], cancelado: str) -> None:
+    """Solo un «sí» marcado sigue adelante; cancelar, rechazar o no marcarlo lo para."""
+    data = getattr(confirmacion, "data", None)
+    if confirmacion.action != "accept" or data is None or not getattr(data, "confirmar", False):
+        raise FoundryError(cancelado)
+
+
+async def _novedad_a_publicar(novedad_id: str, ctx: Ctx) -> dict[str, Any]:
+    client = _prepare(ctx)
+    await _exigir_contenido(client)
+    novedad = await _leer_novedad(client, novedad_id)
+    if novedad.get("status") == "publicada":
+        raise FoundryError(f"«{novedad.get('title')}» ya está publicada.")
+    if not novedad.get("entregas"):
+        raise FoundryError(_SIN_TARJETAS.format(title=novedad.get("title")))
+    return novedad
+
+
+async def _confirma_publicar(
+    novedad: Annotated[dict[str, Any], Resolve(_novedad_a_publicar)], ctx: Ctx
+) -> Elicit[PublicarForm]:
+    """Como los borrados, la pregunta va en un resolver para que funcione en los dos protocolos
+    (FNV-310). A diferencia de ellos, sin nadie a quien preguntar no se sigue: se para."""
+    if not _puede_preguntar(ctx):
+        raise FoundryError(_NO_PUBLICA_SIN_PREGUNTAR)
+    pregunta = "¿Publico esta Novedad? La verán todos los que usan Foundry, en Inicio › Novedades."
+    return Elicit(_pregunta_novedad(novedad, pregunta, _TEXTO_AL_PUBLICAR), PublicarForm)
+
+
+async def _novedad_a_retirar(novedad_id: str, ctx: Ctx) -> dict[str, Any]:
+    client = _prepare(ctx)
+    await _exigir_contenido(client)
+    novedad = await _leer_novedad(client, novedad_id)
+    if novedad.get("status") != "publicada":
+        estado = _ESTADOS.get(str(novedad.get("status")), str(novedad.get("status")))
+        raise FoundryError(
+            f"«{novedad.get('title')}» está {estado}: solo se retira lo que está publicado."
+        )
+    if not novedad.get("entregas"):
+        raise FoundryError(_SIN_TARJETAS.format(title=novedad.get("title")))
+    return novedad
+
+
+async def _confirma_retirar(
+    novedad: Annotated[dict[str, Any], Resolve(_novedad_a_retirar)], ctx: Ctx
+) -> Elicit[RetirarForm]:
+    if not _puede_preguntar(ctx):
+        raise FoundryError(_NO_RETIRA_SIN_PREGUNTAR)
+    pregunta = "¿Retiro esta Novedad? Deja de verse en Inicio › Novedades, pero no se borra."
+    return Elicit(_pregunta_novedad(novedad, pregunta, _TEXTO_AL_RETIRAR), RetirarForm)
+
+
+@mcp.tool(annotations=SOLO_LEE)
+async def list_novedades(ctx: Ctx) -> dict[str, Any]:
+    """Las Novedades de Foundry en resumen: las de «Para publicar», las publicadas y las
+    retiradas, con su id, clase, las tarjetas que cuentan, fechas y el principio del texto. Míralas
+    antes de escribir una. Las que no cuentan tarjetas solo las toca una persona, en la Consola.
+    """
+    try:
+        data = await _prepare(ctx).list_novedades()
+    except FoundryError as e:
+        if e.status == 403:
+            raise FoundryError(
+                "Las Novedades son de la Consola de Foundry, y esta cuenta no tiene acceso a ella."
+            ) from e
+        raise
+    resultado: dict[str, Any] = {"configured": bool(data.get("configured"))}
+    if not resultado["configured"]:
+        resultado["aviso"] = _SIN_AREA
+    for clave, grupo in _GRUPOS:
+        resultado[clave] = [_resumen_novedad(n, extracto=True) for n in data.get(grupo) or []]
+    return resultado
+
+
+@mcp.tool(annotations=CREA)
+async def write_novedad(
+    ctx: Ctx, title: str, body: str, tag: str, task_keys: list[str]
+) -> dict[str, Any]:
+    """Escribe una Novedad y la deja en «Para publicar»: aún no la ve nadie.
+
+    La leen todos los que usan Foundry: cuenta solo lo que nota quien lo usa (qué puede hacer ahora,
+    qué va mejor, qué dejó de fallar), sin claves de tarjeta ni nombres de código. La IA de Foundry
+    se llama «Agente IA». Una Novedad por clase, `tag`: nuevo | mejora | arreglo. `body`: markdown.
+    `task_keys` (obligatorias): las tarjetas del proyecto que cuenta («FNV-555»). Se publica con
+    `publish_novedad`. Solo para quien tiene en la Consola el rol Dueño o Contenido.
+    """
+    client = _prepare(ctx)
+    await _exigir_contenido(client)
+    (title, body), changed = _clean(title, body)
+    _validar_novedad(title, body)
+    clase = _validate(tag, NOVEDAD_TAGS, "tag")
+    novedad = await client.create_novedad(title.strip(), body.strip(), clase, _claves_de_tarjeta(task_keys))
+    return _warned({**_resumen_novedad(novedad), "nota": _PARA_PUBLICAR}, changed)
+
+
+@mcp.tool(annotations=ACTUALIZA)
+async def edit_novedad(
+    ctx: Ctx,
+    novedad_id: str,
+    title: str | None = None,
+    body: str | None = None,
+    tag: str | None = None,
+) -> dict[str, Any]:
+    """Corrige una Novedad; solo cambia lo que pases, con las reglas de `write_novedad`.
+
+    `tag`: nuevo | mejora | arreglo; `""` la deja sin clase; sin pasarlo, se queda la que tiene. Una
+    publicada cambia para todos al momento; una retirada ya no se edita.
+    """
+    client = _prepare(ctx)
+    await _exigir_contenido(client)
+    title, title_changed = _clean_optional(title)
+    body, body_changed = _clean_optional(body)
+    _validar_novedad(title, body)
+    cambios: dict[str, Any] = {}
+    if title is not None:
+        cambios["title"] = title.strip()
+    if body is not None:
+        cambios["body"] = body.strip()
+    if tag is not None:  # «no tocarla» es no pasarla; «quitarla» es pasarla vacía
+        cambios["tag"] = _validate(tag, NOVEDAD_TAGS, "tag") if tag.strip() else None
+    if not cambios:
+        raise FoundryError("No hay nada que cambiar: pasa `title`, `body` o `tag`.")
+    novedad = await client.update_novedad(novedad_id, cambios)
+    publicada = novedad.get("status") == "publicada"
+    nota = "Está publicada: el cambio ya lo ven todos." if publicada else _PARA_PUBLICAR
+    return _warned({**_resumen_novedad(novedad), "nota": nota}, title_changed or body_changed)
+
+
+@mcp.tool(annotations=ACTUALIZA)
+async def publish_novedad(
+    ctx: Ctx,
+    novedad_id: str,
+    confirmacion: Annotated[ElicitationResult[PublicarForm], Resolve(_confirma_publicar)],
+) -> dict[str, Any]:
+    """Publica una Novedad de «Para publicar»: desde ese momento la ven todos en Inicio › Novedades.
+
+    Antes le pregunta a la persona, enseñándole el título, la clase y el texto. Si el cliente no sabe
+    preguntar, o la respuesta no es sí, no publica. Solo para el rol Dueño o Contenido de la Consola.
+    """
+    _exigir_confirmacion(
+        confirmacion, "Publicación cancelada: la Novedad sigue en «Para publicar» y no la ve nadie."
+    )
+    publicada = await _prepare(ctx).publish_novedad(novedad_id)
+    nota = "Publicada: ya la ven todos en Inicio › Novedades. Se retira con `retire_novedad`."
+    return {**_resumen_novedad(publicada), "nota": nota}
+
+
+@mcp.tool(annotations=ACTUALIZA)
+async def retire_novedad(
+    ctx: Ctx,
+    novedad_id: str,
+    confirmacion: Annotated[ElicitationResult[RetirarForm], Resolve(_confirma_retirar)],
+) -> dict[str, Any]:
+    """Retira una Novedad publicada: deja de verse en Inicio › Novedades, pero no se borra.
+
+    Antes le pregunta a la persona, enseñándole cuál. Si el cliente no sabe preguntar, o la respuesta
+    no es sí, no retira. Solo para el rol Dueño o Contenido de la Consola.
+    """
+    _exigir_confirmacion(confirmacion, "Retirada cancelada: la Novedad sigue publicada.")
+    retirada = await _prepare(ctx).retire_novedad(novedad_id)
+    return {**_resumen_novedad(retirada), "nota": "Retirada: ya no se ve en Inicio › Novedades."}
+
+
 # ── prompts: los ritos del tablero, invocables desde el cliente (FNV-270) ─────
 #
 # Cómo se trabaja una tarjeta estaba escrito en las skills del repo: solo lo veía un cliente, y solo
@@ -2678,6 +2992,10 @@ TOOLSETS: dict[str, tuple[str, ...]] = {
         "get_note_backlinks", "link_note_to_task", "get_task_notes", "extract_tasks_from_note",
         "create_tasks_from_seeds",
     ),
+    # Lo que ven todos en Inicio › Novedades: solo para el rol Dueño o Contenido de la Consola.
+    "novedades": (
+        "list_novedades", "write_novedad", "edit_novedad", "publish_novedad", "retire_novedad",
+    ),
 }  # fmt: skip
 TITLES: dict[str, str] = {
     "login": "Iniciar sesión", "logout": "Cerrar sesión", "whoami": "Quién soy (y con qué modelo)",
@@ -2719,6 +3037,9 @@ TITLES: dict[str, str] = {
     "get_task_notes": "Notas que mencionan la tarjeta",
     "extract_tasks_from_note": "Sacar tarjetas de una nota",
     "create_tasks_from_seeds": "Convertir semillas en tarjetas",
+    "list_novedades": "Ver Novedades", "write_novedad": "Escribir Novedad",
+    "edit_novedad": "Corregir Novedad", "publish_novedad": "Publicar Novedad",
+    "retire_novedad": "Retirar Novedad",
 }  # fmt: skip
 
 

@@ -20,7 +20,7 @@ from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
 from foundry_mcp import server
 from foundry_mcp.foundry import FoundryError
-from foundry_mcp.server import ConfirmForm, LoginForm
+from foundry_mcp.server import ConfirmForm, LoginForm, PublicarForm, RetirarForm
 
 PREGUNTA: Any = SimpleNamespace(client_capabilities=SimpleNamespace(elicitation=SimpleNamespace()))
 NO_PREGUNTA: Any = SimpleNamespace(client_capabilities=None)
@@ -54,7 +54,7 @@ class ElicitationSchemaTests(TestCase):
         """La especificación solo admite `$schema`, `type`, `properties` y `required` en la raíz del
         formulario. Codex se ciñe a eso: con un `title` de más no enseña el diálogo y lo cancela solo,
         así que ni se podía entrar ni confirmar un borrado (salió manejando Codex en FNV-314)."""
-        for form in (LoginForm, ConfirmForm):
+        for form in (LoginForm, ConfirmForm, PublicarForm, RetirarForm):
             with self.subTest(form=form.__name__):
                 schema = render_elicitation_schema(form)
                 self.assertLessEqual(set(schema), {"$schema", "type", "properties", "required"})

@@ -8,7 +8,8 @@ Servidor **MCP** (Model Context Protocol) que deja a **Claude Code, Codex, OpenC
 otros clientes compatibles trabajar con los **tableros y las notas de
 [Foundry](https://foundry.collie.digital)**: leer y mover tarjetas, gestionar épicas, sprints y
 etiquetas, dejar avances y verificaciones con su commit, proponer criterios y decisiones para que
-una persona los apruebe, y leer y escribir la documentación del Área.
+una persona los apruebe, leer y escribir la documentación del Área, y redactar las Novedades de
+Foundry para que una persona las publique.
 
 *An MCP server that lets AI coding agents work with Foundry's agile boards and notes.*
 
@@ -137,6 +138,7 @@ Si la fijas, al salir una nueva hay que subirla a mano en cada cliente.
 - *«Pasa a Hecho todas las tarjetas de En revisión que tengan sus casos de prueba en verde.»*
 - *«Deja en la FNV-42 el avance con el commit que acabo de hacer y la verificación con los tests.»*
 - *«Lee la nota de arquitectura del Área y dime qué decisiones siguen abiertas.»*
+- *«Escribe la Novedad de lo que acabamos de subir y enséñamela antes de publicarla.»*
 
 ## Configuración
 
@@ -149,7 +151,7 @@ cliente) o, si trabajas con una copia del código, en un `.env` en su raíz.
 | `FOUNDRY_TIMEOUT` | Segundos de espera a la API (30 por omisión). |
 | `FOUNDRY_AGENT_SOURCE` | Qué cliente firma lo que crea el agente. `auto` lo deduce de la sesión MCP; si tu cliente se anuncia con un nombre genérico, fíjalo (`codex`, `claude_code`, `opencode`, `gemini`…). |
 | `FOUNDRY_AGENT_MODEL` | El modelo que usa el agente, si es siempre el mismo. Lo que diga el cliente (Codex) o declare el agente en la sesión manda sobre esto. |
-| `FOUNDRY_TOOLSETS` | Qué grupos de herramientas exponer, separados por comas: `tableros` (tarjetas, hilo, gates, vínculos), `qa`, `sprints`, `columnas`, `adjuntos`, `notas`. Sin la variable, todos. `login`, `logout` y `whoami` van siempre. Úsalo en clientes que cargan todas las herramientas en el contexto (Codex, los de `mcpServers`): con solo `notas` la lista pesa unos 9 000 caracteres en vez de 47 000. |
+| `FOUNDRY_TOOLSETS` | Qué grupos de herramientas exponer, separados por comas: `tableros` (tarjetas, hilo, gates, vínculos), `qa`, `sprints`, `columnas`, `adjuntos`, `notas`, `novedades`. Sin la variable, todos. `login`, `logout` y `whoami` van siempre. Úsalo en clientes que cargan todas las herramientas en el contexto (Codex, los de `mcpServers`): con solo `notas` la lista pesa unos 9 000 caracteres en vez de 50 000. Si tu cuenta no tiene la Consola, `novedades` no te sirve: déjalo fuera. |
 | `FOUNDRY_TOKEN`, o `FOUNDRY_EMAIL` + `FOUNDRY_PASSWORD` | Solo para automatización o para clientes sin diálogo: el MCP entra sin preguntar. Para uso normal, no los definas. |
 
 ## Identidad del agente
@@ -207,13 +209,14 @@ clientes de la máquina. Para automatizar, `FOUNDRY_TOKEN` o `FOUNDRY_EMAIL` + `
 protocolo) y también las anteriores, con las que conectan hoy Claude Code, Codex y OpenCode. En
 2026-07-28 el servidor ya no puede abrir un diálogo a mitad de una herramienta cualquiera: si una
 dice que no hay sesión, llama a **`login`**, que sí abre el diálogo, y repite. Las preguntas antes
-de borrar funcionan igual en las dos revisiones.
+de borrar, o de publicar una Novedad, funcionan igual en las dos revisiones.
 
 ## Herramientas
 
-80 herramientas y 3 prompts. Cada una declara si **solo lee** (25), si **crea o actualiza** (49) o
+85 herramientas y 3 prompts. Cada una declara si **solo lee** (26), si **crea o actualiza** (53) o
 si **borra** (6): el cliente lo usa para saber qué puede aprobar solo y dónde pararse. Las que
-borran (tarjeta, nota, adjunto, columna) además preguntan antes y dicen qué se va a perder.
+borran (tarjeta, nota, adjunto, columna) además preguntan antes y dicen qué se va a perder. Publicar
+o retirar una Novedad también pregunta, y ahí sin un «sí» de una persona no se hace.
 
 **Sesión y panorama**
 
@@ -318,6 +321,27 @@ Los textos que la IA escribe en criterios, decisiones, comentarios y tarjetas no
 | `link_note_to_task` · `get_task_notes` | Atar una nota a una tarjeta · qué documentación respalda una tarjeta. |
 | `extract_tasks_from_note` | Saca tarjetas de una nota, con la referencia al párrafo del que salen. |
 
+**Novedades**
+
+Lo que ven todos los que usan Foundry en *Inicio › Novedades*. Son de la Consola: solo las
+escribe y publica una cuenta con el rol **Dueño** o **Contenido** en ella. Con cualquier otra, las
+que escriben fallan antes de tocar nada y lo dicen.
+
+El agente las redacta y las deja **«Para publicar»**, donde no las ve nadie. Publicar y retirar lo
+confirma siempre una persona: el MCP le enseña el título, la clase y el texto, y sin su «sí» no
+publica. Si el cliente no sabe preguntar (OpenCode 1.18), no publica: la Novedad se queda «Para
+publicar» y se publica desde la Consola (*Contenido › Novedades*).
+
+| Herramienta | Qué hace |
+|---|---|
+| `list_novedades` | Las de «Para publicar», las publicadas y las retiradas, en resumen: clase, tarjetas que cuentan, fechas y el principio del texto. |
+| `write_novedad` | Escribe una y la deja «Para publicar». Una por clase (`nuevo`, `mejora`, `arreglo`), con las tarjetas del proyecto que cuenta (`task_keys`, obligatorias). |
+| `edit_novedad` | Corrige título, texto o clase (solo lo que pases; `tag=""` la deja sin clase). Una publicada cambia para todos al momento. |
+| `publish_novedad` · `retire_novedad` | Publicarla · retirarla, que la quita de Novedades sin borrarla. Las dos preguntan antes a la persona. |
+
+Las que no cuentan ninguna tarjeta las escribió una persona en la Consola: el agente no las
+corrige, ni las publica ni las retira.
+
 **Prompts**, que lanzas tú desde el cliente como un comando:
 
 | Prompt | Qué hace |
@@ -359,6 +383,8 @@ Si te hace falta algo, [abre una incidencia](https://github.com/Collie-Valley/fo
 | Pide entrar cada vez | No marcaste «recordar»: la sesión se queda solo en memoria. |
 | *«Este cliente no sabe abrir el diálogo…»* | Tu cliente no soporta *elicitation* (OpenCode 1.18). Entra una vez desde Claude Code o Codex marcando «recordar», o usa `FOUNDRY_TOKEN`. |
 | 403 al cambiar algo | La cuenta es observadora o no es miembro de esa Área. |
+| *«Las Novedades solo las escriben y publican quienes tienen en la Consola…»* | La cuenta no tiene en la Consola el rol Dueño o Contenido. No se ha tocado nada. |
+| `publish_novedad` dice que el cliente no sabe preguntar | Sin una persona que lo confirme no se publica. Publícala desde la Consola, en *Contenido › Novedades*. |
 | 404 en un tablero o una tarjeta | El id no es correcto, o la cuenta no ve ese tablero. |
 | Las tools nuevas no aparecen | Los clientes leen la lista de tools al arrancar: reinícialo. |
 

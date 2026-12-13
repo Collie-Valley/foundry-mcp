@@ -24,7 +24,14 @@ class FoundryError(ToolError):
     Hereda de `ToolError` a propósito: desde el SDK 2.x, cualquier otra excepción le llega al
     modelo solo como «Error executing tool …», sin el motivo (FNV-310). Y el motivo es justo lo que
     le deja corregirse: qué columnas hay, qué campo rechazó la API, por qué falta la sesión.
+
+    `status` es el código HTTP cuando el error lo dio la API: deja contar un 403 con lo que
+    significa en cada sitio (en la Consola no es un rol de Área, FNV-562).
     """
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 # Callback que devuelve un token FRESCO (interactivo o desde overrides de entorno).
@@ -85,7 +92,7 @@ class FoundryClient:
             headers["Authorization"] = f"Bearer {self.token}"
             r = await self._send(method, path, headers, **kw)
         if r.status_code >= 400:
-            raise FoundryError(_error_message(r))
+            raise FoundryError(_error_message(r), status=r.status_code)
         return r
 
     async def _send(self, method: str, path: str, headers: dict[str, str], **kw: Any) -> httpx.Response:
@@ -749,6 +756,41 @@ class FoundryClient:
 
     async def task_mentions(self, task_id: str) -> list[dict[str, Any]]:
         return await self._list("GET", f"/tasks/{task_id}/mentions")
+
+    # ── Novedades: lo que ven todos en Inicio › Novedades (FNV-562) ──────────
+    # Viven en la Consola: las escribe y publica quien tiene en ella permiso de escritura en
+    # «contenido» (roles Dueño y Contenido). El backend lo valida; el MCP lo mira antes para
+    # poder explicarlo, y para no preguntarle a nadie si publica lo que su cuenta no puede.
+    async def console_me(self) -> dict[str, Any]:
+        """El rol de la cuenta en la Consola y qué secciones lee o escribe (403 si no tiene rol)."""
+        return await self._obj("GET", "/console/me")
+
+    async def list_novedades(self) -> dict[str, Any]:
+        """`configured` y las Novedades por estado: `proposals`, `published` y `retired`."""
+        return await self._obj("GET", "/console/novedades")
+
+    async def create_novedad(
+        self, title: str, body: str, tag: str | None, task_keys: list[str]
+    ) -> dict[str, Any]:
+        """Nace `propuesta` («Para publicar»). Desde un agente, `task_keys` es obligatorio: las
+        tarjetas que cuenta, de los tableros del Área del proyecto."""
+        return await self._obj(
+            "POST",
+            "/console/novedades",
+            json={"title": title, "body": body, "tag": tag, "task_keys": task_keys},
+        )
+
+    async def update_novedad(self, novedad_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+        """PATCH parcial (`title`, `body`, `tag`): lo que no viaja se queda. `tag: None` la deja
+        sin clase."""
+        return await self._obj("PATCH", f"/console/novedades/{novedad_id}", json=changes)
+
+    async def publish_novedad(self, novedad_id: str) -> dict[str, Any]:
+        return await self._obj("POST", f"/console/novedades/{novedad_id}/publish")
+
+    async def retire_novedad(self, novedad_id: str) -> dict[str, Any]:
+        """Deja de verse en Novedades sin borrarse. Solo una que esté publicada."""
+        return await self._obj("POST", f"/console/novedades/{novedad_id}/retire")
 
     async def close(self) -> None:
         await self._c.aclose()
