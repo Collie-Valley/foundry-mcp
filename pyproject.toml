@@ -73,7 +73,9 @@ target-version = "py310"   # el mínimo que promete `requires-python`
 select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
 # Escribimos en español: el guion corto de los rangos («0–100», «1–4 casos») es el correcto y no
 # un descuido de teclado. Sin esto, RUF002 pide cambiarlo por un guion normal en cada docstring.
-allowed-confusables = ["–"]
+# La `›` es la de las migas de pan de Foundry («Inicio › Novedades»): se escribe como la enseña la
+# app, para que quien la lea la encuentre (FNV-562).
+allowed-confusables = ["–", "›"]
 
 [tool.ruff.lint.per-file-ignores]
 # En una prueba, leer un archivo de unos kilobytes dentro de una función asíncrona no bloquea a
