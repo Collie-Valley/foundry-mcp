@@ -125,6 +125,11 @@ mcp = MCPServer(
         "`whoami(agent_model=...)`: el servidor lo recuerda y lo pone en todo lo que hagas en la "
         "sesión. Todo lo que escribes queda marcado como de IA (procedencia `ia`): no firmes los "
         "textos. Lo que escribe exige rol colaborador o dueño: el backend valida permisos por rol. "
+        "En la ficha y el hilo abre con el resultado u objetivo. Una idea breve basta por sí sola. "
+        "Con varias ideas usa Markdown con apartados (##), listas (-) y pasos numerados, o el "
+        'argumento opcional `sections`, por ejemplo {"Cambios":["Uno","Dos"],"Pendiente":"Revisar"}. '
+        "Cada clave es un subtítulo y su valor, texto Markdown o viñetas. Conserva los metadatos "
+        "en sus campos. "
         "Los gates humanos (`review_*`) son decisión de una persona: úsalos solo si te lo piden. "
         "Las Novedades (lo que ven todos en Inicio › Novedades) se escriben con `write_novedad` y "
         "quedan «Para publicar»: publicarlas lo confirma una persona."
@@ -504,6 +509,30 @@ def _clean_optional(text: str | None) -> tuple[str | None, bool]:
 def _warned(result: dict[str, Any], changed: bool) -> dict[str, Any]:
     """Si se convirtieron entidades, la respuesta lo dice: que la IA aprenda a no escribirlas."""
     return {**result, "aviso": ENTITY_WARNING} if changed else result
+
+
+# FNV-570. El backend y los clientes antiguos siguen recibiendo Markdown normal.
+TaskSections = dict[str, str | list[str]] | None
+
+
+def _with_sections(summary: str, sections: TaskSections) -> str:
+    """Cada título agrupa texto Markdown o una lista de puntos, en el orden recibido."""
+    if not sections:
+        return summary
+    blocks = [summary.rstrip()] if summary.strip() else []
+    for heading, value in sections.items():
+        if not heading.strip() or len(heading.splitlines()) != 1:
+            raise FoundryError("Indica un título de una sola línea y con texto en sections.")
+        if isinstance(value, str):
+            body = value.strip()
+        else:
+            if any(not line.strip() or len(line.splitlines()) != 1 for line in value):
+                raise FoundryError("Cada viñeta de sections debe ocupar una línea y tener texto.")
+            body = "\n".join(f"- {line.strip()}" for line in value)
+        if not body:
+            raise FoundryError("Omite los apartados vacíos de sections.")
+        blocks.append(f"## {heading.strip()}\n\n{body}")
+    return "\n\n".join(blocks)
 
 
 async def _add_agent_comment(
@@ -1224,21 +1253,16 @@ async def create_task(
     parent_id: str | None = None,
     story_points: float | None = None,
     agent_model: str = "",
+    sections: TaskSections = None,
 ) -> dict[str, Any]:
-    """Crea una tarjeta (work item) en un tablero. Nace al final de la columna.
-
-    `column`: nombre o id; **déjalo vacío** y nacerá en la columna de entrada del tablero (la primera
-    de categoría `todo`), porque los nombres cambian de un tablero a otro.
-    `priority`: highest|high|medium|low|lowest (o baja|media|alta). `kind`: tarea|bug|incidencia.
-    `issue_type`: epic|historia|tarea|bug|incidencia|subtarea; `parent_id`: la tarjeta padre. Una
-    épica agrupa historias, tareas, bugs e incidencias; una historia, tareas, bugs, incidencias y
-    subtareas; una tarea/bug/incidencia, subtareas. La subtarea exige padre; la épica no lo admite.
-    `story_points`: estimación. `assignee`: nombre, email o id de un miembro.
-
-    Nace **oficial**, no propuesta: lo que deba revisar una persona va con `propose_criterion` o
-    `record_decision`.
+    """Crea una tarjeta oficial al final de `column` (nombre o id, por defecto la de entrada).
+    `description` en Markdown o con `sections`. `issue_type`: epic|historia|tarea|bug|incidencia|subtarea.
+    La épica no admite padre. La subtarea exige padre (`parent_id`). Una historia agrupa tareas,
+    bugs, incidencias y subtareas. `priority`: highest|high|medium|low|lowest o baja|media|alta.
+    `kind`: tarea|bug|incidencia. `assignee`: nombre, email o id. Las propuestas van por
+    `propose_criterion` o `record_decision`.
     """
-    (title, description), changed = _clean(title, description)
+    (title, description), changed = _clean(title, _with_sections(description, sections))
     client = _prepare(ctx, agent_model)
     detail = await client.get_initiative(initiative_id)
     columns = _columns_of(detail)
@@ -1293,14 +1317,17 @@ async def edit_task(
     kind: str | None = None,
     assignee: str | None = None,
     agent_model: str = "",
+    sections: TaskSections = None,
 ) -> dict[str, Any]:
-    """Edita una tarjeta; solo cambian los campos que pases.
-
-    `priority`: highest|high|medium|low|lowest (o baja|media|alta). `kind`: tarea|bug|incidencia.
-    `assignee`: nombre, email o id; `""` lo quita. Tipo y padre: `set_task_hierarchy`; estimación y
-    fechas: `set_task_details`.
+    """Edita solo lo enviado. `sections` exige `description` y reemplaza la descripción completa.
+    `assignee`: nombre, email, id o "" para quitarlo. Tipo y padre en `set_task_hierarchy`.
+    Estimación y fechas en `set_task_details`. `priority` y `kind` como en `create_task`.
     """
     title, title_changed = _clean_optional(title)
+    if sections:
+        if description is None:
+            raise FoundryError("Para usar sections en edit_task indica la description que se conservará.")
+        description = _with_sections(description, sections)
     description, description_changed = _clean_optional(description)
     changed = title_changed or description_changed
     client = _prepare(ctx, agent_model)
@@ -1380,12 +1407,11 @@ async def add_task_comment(
     task_id: str,
     content: str,
     agent_model: str = "",
+    sections: TaskSections = None,
 ) -> dict[str, Any]:
-    """Deja una **nota** libre en el hilo de una tarjeta. Para un avance, criterio, decisión,
-    bloqueo, verificación o pregunta usa mejor `add_task_entry` o su tool propia: queda tipado.
-    """
+    """Nota libre en Markdown o con `sections`. Para aportes tipados usa `add_task_entry`."""
     return await _add_agent_comment(
-        ctx, initiative_id, task_id, content, agent_model=agent_model
+        ctx, initiative_id, task_id, _with_sections(content, sections), agent_model=agent_model
     )
 
 
@@ -1398,19 +1424,17 @@ async def add_task_entry(
     kind: str = "avance",
     meta: dict[str, Any] | None = None,
     agent_model: str = "",
+    sections: TaskSections = None,
 ) -> dict[str, Any]:
-    """Deja un **aporte tipado** en el hilo de una tarjeta, en vez de un comentario plano.
-
-    `kind`: avance · criterio · decision · bloqueo (levanta la bandera de impedimento) ·
-    verificacion · pregunta · nota. `meta`: JSON libre para máquinas (p. ej. `{"commit": "abc123"}`).
-    Para avance, bloqueo y verificación usa mejor `report_progress`, `flag_blocker` y
-    `report_verification`, que estructuran los datos.
+    """Aporte en Markdown o con `sections`. `kind`: avance|criterio|decision|bloqueo|verificacion|
+    pregunta|nota. El bloqueo levanta la bandera. `meta` admite JSON para contexto adicional.
+    Prefiere `report_progress`, `flag_blocker` o `report_verification` si aplican.
     """
     return await _add_agent_comment(
         ctx,
         initiative_id,
         task_id,
-        content,
+        _with_sections(content, sections),
         entry_kind=kind,
         meta=meta,
         agent_model=agent_model,
@@ -1458,14 +1482,14 @@ async def report_progress(
     checklist: list[str] | None = None,
     repo_url: str = "",
     agent_model: str = "",
+    sections: TaskSections = None,
 ) -> dict[str, Any]:
-    """Deja un **avance** en una tarjeta: qué se hizo, cuánto queda y en qué código se ve.
-
-    `percent`: 0–100. `checklist`: pasos `"[x] hecho"` / `"[ ] pendiente"`. `repo_url`: el commit o
-    PR; queda vinculado a la tarjeta y enlazado en la entrada.
+    """Resume el avance. Agrupa cambios y pendientes en `sections`. `percent`: 0–100.
+    `checklist`: "[x] hecho" / "[ ] pendiente". `repo_url` vincula el commit o PR.
     """
     if percent is not None and not 0 <= percent <= 100:
         raise FoundryError(f"percent debe estar entre 0 y 100 (recibido: {percent}).")
+    content = _with_sections(content, sections)
     client = _prepare(ctx, agent_model)
     meta = await _repo_meta(client, initiative_id, task_id, repo_url)
     if percent is not None:
@@ -1491,11 +1515,12 @@ async def flag_blocker(
     reason: str,
     repo_url: str = "",
     agent_model: str = "",
+    sections: TaskSections = None,
 ) -> dict[str, Any]:
-    """Marca una tarjeta como **bloqueada** y por qué: deja el motivo en el hilo y levanta la
-    bandera de impedimento del tablero. Úsalo en cuanto algo te frene (una credencial, una decisión
-    humana, un test que no pasa), no solo en el chat. `repo_url`: el commit/PR donde se ve.
+    """Marca el bloqueo y deja el motivo en el hilo. `sections` para alternativas.
+    `repo_url` vincula el commit o PR.
     """
+    reason = _with_sections(reason, sections)
     client = _prepare(ctx, agent_model)
     meta = await _repo_meta(client, initiative_id, task_id, repo_url)
     return await client.add_task_comment(
@@ -1518,11 +1543,10 @@ async def report_verification(
     detail: str = "",
     url: str = "",
     agent_model: str = "",
+    sections: TaskSections = None,
 ) -> dict[str, Any]:
-    """Deja la **verificación** de una tarjeta: la evidencia de que funciona, o de que no.
-
-    `status`: ok|fallo|parcial. `detail`: qué probaste y con qué resultado (tests, build, prueba a
-    mano), con números. `url`: la evidencia (CI, PR, captura).
+    """Verificación `ok|fallo|parcial`. En `detail` o `sections` indica pruebas, resultados y límites.
+    `url` enlaza la evidencia.
     """
     st = _validate(status, VERIFICATION_STATUSES, "status")
     meta: dict[str, Any] = {"status": st}
@@ -1532,7 +1556,7 @@ async def report_verification(
         ctx,
         initiative_id,
         task_id,
-        detail or f"Verificación: {st}",
+        _with_sections(detail, sections) or f"Verificación: {st}",
         entry_kind="verificacion",
         meta=meta,
         agent_model=agent_model,
@@ -1902,10 +1926,10 @@ async def create_epic(
     description: str = "",
     priority: str = "medium",
     agent_model: str = "",
+    sections: TaskSections = None,
 ) -> dict[str, Any]:
-    """Crea una **épica** (work item raíz que agrupa historias, tareas, bugs e incidencias). Atajo de
-    `create_task` con `issue_type=epic`. Cuelga hijas de ella con `parent_id` al crearlas; a su vez,
-    una historia puede agrupar tareas, bugs, incidencias y subtareas.
+    """Crea una épica raíz como `create_task` con `issue_type=epic`. Admite `sections`.
+    Vincula hijas con `parent_id`.
     """
     # `create_task` pasó por el decorador de FastMCP, que la devuelve sin tipo: se lo pone esta línea.
     epic: dict[str, Any] = await create_task(
@@ -1914,6 +1938,7 @@ async def create_epic(
         title,
         column=column,
         description=description,
+        sections=sections,
         priority=priority,
         issue_type="epic",
         agent_model=agent_model,
@@ -2885,6 +2910,9 @@ def trabajar_tarjeta(initiative_id: str, task_id: str) -> str:
     """El rito de principio a fin sobre una tarjeta concreta."""
     return f"""Trabaja la tarjeta {task_id} del tablero {initiative_id} siguiendo este ciclo:
 
+Abre la descripción y el hilo con la idea principal. Si hay varias, usa subtítulos y listas
+en Markdown o `sections`. Para una actualización breve basta una frase.
+
 0. **Di con qué modelo trabajas.** Llama a `whoami` con `agent_model` (tu modelo exacto): queda
    en todo lo que hagas en la sesión, y así cada aporte dice qué IA lo hizo.
 1. **Entérate antes de tocar nada.** Lee la tarjeta con `get_task`, su historial con
@@ -2916,7 +2944,9 @@ def dejar_avance(initiative_id: str, task_id: str) -> str:
 Antes de escribir, lee lo que ya hay en su hilo (`get_task_comments`): un avance que repite lo
 anterior es ruido.
 
-En `report_progress`:
+En `report_progress`, resume el resultado en una frase. Si hay varios puntos, agrúpalos en
+Markdown o con `sections` bajo subtítulos como «Cambios» y «Pendiente». Omite bloques vacíos.
+
 - **Qué se construyó**, respondiendo al alcance que pedía la tarjeta — no una lista de archivos.
 - **Qué quedó fuera y por qué**. Lo que se decidió no hacer vale tanto como lo hecho.
 - **El commit** en `repo_url`, y `percent` con lo que de verdad está terminado.

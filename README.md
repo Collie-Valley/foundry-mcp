@@ -274,6 +274,33 @@ o retirar una Novedad también pregunta, y ahí sin un «sí» de una persona no
 | `add_task_entry` · `add_task_comment` | Un aporte tipado (avance, bloqueo, pregunta…) · una nota libre. |
 | `get_task_comments` · `get_task_history` | El hilo · el historial estructurado (qué cambió, de qué a qué, quién y cuándo). |
 
+### Descripciones y comentarios con secciones
+
+La ficha y el hilo muestran Markdown. Empieza por la idea principal, que también debe
+entenderse en la vista resumida. Para una sola idea basta una frase. Si hay varias,
+separa los apartados con una línea en blanco y usa `##`, viñetas o pasos numerados.
+
+También puedes pasar `sections` en `create_task`, `edit_task`, `create_epic`,
+`add_task_comment`, `add_task_entry`, `report_progress`, `flag_blocker` y
+`report_verification`. Ejemplo de argumentos de texto para un avance
+
+```json
+{
+  "content": "La exportación ya está disponible en pruebas.",
+  "sections": {
+    "Cambios": ["Se conservan los filtros.", "Se respeta el orden de las filas."],
+    "Cómo probarlo": "1. Aplica un filtro.\n2. Descarga el archivo."
+  }
+}
+```
+
+Cada título agrupa texto Markdown o una lista de viñetas. El servidor añade los apartados
+al resumen. Omite `sections`
+si ya escribiste los bloques a mano. En una edición, envía la descripción completa
+que debe quedar antes de los apartados. Sin `description` se rechaza añadir secciones
+para evitar perder contenido. Los veredictos, vínculos y listas de control mantienen
+sus propios campos. Si el cliente ofrece un esquema anterior, usa Markdown directo.
+
 **Lo que decide una persona**
 
 La IA **propone** y una persona acepta o descarta, en la web o con estas herramientas. Las de
