@@ -20,7 +20,9 @@ from foundry_mcp.server import ALWAYS_ON, TITLES, TOOLSETS, _finish_tools, _sele
 # menos un 30 %. El tope deja algo de holgura para herramientas nuevas, pero avisa si se engorda.
 # La 0.5.0 lo subió de 36 000 a 39 000: las cinco de Novedades (FNV-562) suman unos 2 400 y la
 # lista ya iba por 35 800. Quien no tiene la Consola las deja fuera con FOUNDRY_TOOLSETS.
-MAX_DESCRIPTIONS_AND_SCHEMAS = 39_000
+# Las diez del Área y los ajustes del tablero (FV-11 a FV-15) lo suben a 45 000; el grupo `areas` se
+# puede dejar fuera: solo hace falta para montar un proyecto.
+MAX_DESCRIPTIONS_AND_SCHEMAS = 45_000
 
 
 class RegistryTests(IsolatedAsyncioTestCase):

@@ -151,7 +151,7 @@ cliente) o, si trabajas con una copia del código, en un `.env` en su raíz.
 | `FOUNDRY_TIMEOUT` | Segundos de espera a la API (30 por omisión). |
 | `FOUNDRY_AGENT_SOURCE` | Qué cliente firma lo que crea el agente. `auto` lo deduce de la sesión MCP; si tu cliente se anuncia con un nombre genérico, fíjalo (`codex`, `claude_code`, `opencode`, `gemini`…). |
 | `FOUNDRY_AGENT_MODEL` | El modelo que usa el agente, si es siempre el mismo. Lo que diga el cliente (Codex) o declare el agente en la sesión manda sobre esto. |
-| `FOUNDRY_TOOLSETS` | Qué grupos de herramientas exponer, separados por comas: `tableros` (tarjetas, hilo, gates, vínculos), `qa`, `sprints`, `columnas`, `adjuntos`, `notas`, `novedades`. Sin la variable, todos. `login`, `logout` y `whoami` van siempre. Úsalo en clientes que cargan todas las herramientas en el contexto (Codex, los de `mcpServers`): con solo `notas` la lista pesa unos 9 000 caracteres en vez de 50 000. Si tu cuenta no tiene la Consola, `novedades` no te sirve: déjalo fuera. |
+| `FOUNDRY_TOOLSETS` | Qué grupos de herramientas exponer, separados por comas: `tableros` (tarjetas, hilo, gates, vínculos), `qa`, `areas` (montar un proyecto: el Área, su perfil de IA y sus repositorios), `sprints`, `columnas`, `adjuntos`, `notas`, `novedades`. Sin la variable, todos. `login`, `logout` y `whoami` van siempre. Úsalo en clientes que cargan todas las herramientas en el contexto (Codex, los de `mcpServers`): con solo `notas` la lista pesa unos 9 000 caracteres en vez de 50 000. Si tu cuenta no tiene la Consola, `novedades` no te sirve: déjalo fuera. |
 | `FOUNDRY_TOKEN`, o `FOUNDRY_EMAIL` + `FOUNDRY_PASSWORD` | Solo para automatización o para clientes sin diálogo: el MCP entra sin preguntar. Para uso normal, no los definas. |
 
 ## Identidad del agente
@@ -213,8 +213,8 @@ de borrar, o de publicar una Novedad, funcionan igual en las dos revisiones.
 
 ## Herramientas
 
-85 herramientas y 3 prompts. Cada una declara si **solo lee** (26), si **crea o actualiza** (53) o
-si **borra** (6): el cliente lo usa para saber qué puede aprobar solo y dónde pararse. Las que
+95 herramientas y 3 prompts. Cada una declara si **solo lee** (30), si **crea o actualiza** (58) o
+si **borra** (7): el cliente lo usa para saber qué puede aprobar solo y dónde pararse. Las que
 borran (tarjeta, nota, adjunto, columna) además preguntan antes y dicen qué se va a perder. Publicar
 o retirar una Novedad también pregunta, y ahí sin un «sí» de una persona no se hace.
 
@@ -230,10 +230,19 @@ o retirar una Novedad también pregunta, y ahí sin un «sí» de una persona no
 | `get_task` | Una tarjeta entera, descripción incluida, por su id o su clave (`FNV-308`). |
 | `search_tasks` | Buscar tarjetas por texto, etiquetas, columna o tipo. |
 
+**El Área**
+
+| Herramienta | Qué hace |
+|---|---|
+| `get_space` · `create_space` · `edit_space` | La ficha de un Área · crearla (repetir tras un corte no la duplica) · su nombre, descripción e icono. |
+| `get_space_ai_profile` · `edit_space_ai_profile` | Lo que sabe de ella el Agente IA: dominio, contexto, políticas y modo. |
+| `list_space_repos` · `add_space_repos` · `remove_space_repo` | Su catálogo de repositorios, sin duplicar el mismo por web y por Git. |
+
 **Tableros y columnas**
 
 | Herramienta | Qué hace |
 |---|---|
+| `get_board_settings` · `edit_board_settings` | Nombre, prefijo, vista, campos de la tarjeta, estimación y sprints de un tablero. |
 | `list_board_presets` | Las plantillas de columnas entre las que se elige al crear un tablero. |
 | `create_board` | Tablero nuevo, personal o de un Área, con una plantilla o columnas a medida. |
 | `move_board_to_space` | Lleva un tablero personal a un Área para compartirlo. |

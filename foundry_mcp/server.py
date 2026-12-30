@@ -1000,6 +1000,201 @@ async def search_tasks(
     return {"total": len(found), "tasks": found[: max(limit, 0)]}
 
 
+# ── tools: el Área (FV-11 a FV-14) ───────────────────────────────────────────
+# Montar un proyecto entero desde el cliente: el Área, su ficha, lo que sabe de ella el Agente IA y
+# sus repositorios. Todo parcial y repetible: un alta que se corta a medias se retoma llamando otra
+# vez, sin dejar un Área de más ni pisar lo que ya había.
+AI_MODES = ("brainstorm", "critico", "ejecutor", "analista")
+
+
+def _space_card(space: dict[str, Any], me_id: str) -> dict[str, Any]:
+    """La ficha del Área; `mine` = eres su dueño, que es quien puede editarla."""
+    fields = ("id", "name", "description", "icon", "is_personal", "owner_id")
+    return {**{f: space.get(f) for f in fields}, "mine": space.get("owner_id") == me_id}
+
+
+def _alternatives(cards: list[dict[str, Any]]) -> str:
+    return "; ".join(
+        f"{c['id']} («{c['name']}», {'tuya' if c['mine'] else 'de otra persona'})" for c in cards
+    )
+
+
+async def _space_cards(client: FoundryClient) -> list[dict[str, Any]]:
+    me_id = str((await client.me())["id"])
+    return [_space_card(s, me_id) for s in await client.list_spaces()]
+
+
+def _only_given(**fields: str | None) -> dict[str, Any]:
+    """Lo que se pidió cambiar. `None` es «no lo toques»; una cadena vacía, «vacíalo»."""
+    changes = {k: v for k, v in fields.items() if v is not None}
+    if not changes:
+        raise FoundryError(f"No hay nada que cambiar: pasa al menos uno de {', '.join(fields)}.")
+    return changes
+
+
+@mcp.tool(annotations=SOLO_LEE)
+async def get_space(ctx: Ctx, space: str) -> dict[str, Any]:
+    """La ficha de un Área por id o nombre: name, description, icon, `is_personal` (el espacio
+    personal, no compartido) y `mine` (eres su dueño y puedes editarla). Si el nombre lo llevan
+    varias, falla y las enumera."""
+    cards = await _space_cards(_prepare(ctx))
+    found = [c for c in cards if c["id"] == space] or [
+        c for c in cards if _norm(str(c["name"])) == _norm(space)
+    ]
+    if not found:
+        raise FoundryError(f"No ves ningún Área «{space}». Las que hay: `list_spaces`.")
+    if len(found) > 1:
+        raise FoundryError(f"Hay {len(found)} Áreas «{space}»; usa el id: {_alternatives(found)}.")
+    return found[0]
+
+
+@mcp.tool(annotations=CREA)
+async def create_space(
+    ctx: Ctx, name: str, allow_duplicate: bool = False, agent_model: str = ""
+) -> dict[str, Any]:
+    """Crea un Área de trabajo y devuelve su ficha; su `id` es el `space_id` de `create_board`.
+
+    Se puede repetir tras un corte: si ya tienes un Área con ese nombre, la devuelve con
+    `created: false`. Si hay varias, o es de otra persona, falla y las enumera: usa su id, o
+    `allow_duplicate=true` para crear otra. Al retomar, mira `list_boards(space_id)` antes de
+    volver a crear el tablero.
+    """
+    clean = " ".join(name.split())
+    if not clean:
+        raise FoundryError("El Área necesita un nombre.")
+    client = _prepare(ctx, agent_model)
+    me_id = str((await client.me())["id"])
+    if not allow_duplicate:
+        cards = [_space_card(s, me_id) for s in await client.list_spaces()]
+        same = [c for c in cards if not c["is_personal"] and _norm(str(c["name"])) == _norm(clean)]
+        if len(same) == 1 and same[0]["mine"]:
+            return {**same[0], "created": False}
+        if same:
+            raise FoundryError(
+                f"Ya hay Áreas con ese nombre y no elijo por ti: {_alternatives(same)}. Usa el id de la "
+                "que sea, o `allow_duplicate=true` para crear otra."
+            )
+    return {**_space_card(await client.create_space(clean), me_id), "created": True}
+
+
+@mcp.tool(annotations=ACTUALIZA)
+async def edit_space(
+    ctx: Ctx,
+    space_id: str,
+    name: str | None = None,
+    description: str | None = None,
+    icon: str | None = None,
+    agent_model: str = "",
+) -> dict[str, Any]:
+    """Cambia la ficha del Área: solo lo que pases. `description=""` o `icon=""` lo vacían; `icon`
+    es un emoji. Solo su dueño. Devuelve la ficha guardada."""
+    changes = _only_given(name=name, description=description, icon=icon)
+    client = _prepare(ctx, agent_model)
+    saved = await client.edit_space(space_id, changes)
+    return _space_card(saved, str(saved.get("owner_id")))  # el backend solo deja al dueño
+
+
+@mcp.tool(annotations=SOLO_LEE)
+async def get_space_ai_profile(ctx: Ctx, space_id: str) -> dict[str, Any]:
+    """Lo que el Agente IA sabe del Área: `dominio`, `contexto`, `politicas` y `default_mode`, más
+    `modes` (los modos válidos)."""
+    return {**await _prepare(ctx).get_agent_profile(space_id), "modes": list(AI_MODES)}
+
+
+@mcp.tool(annotations=ACTUALIZA)
+async def edit_space_ai_profile(
+    ctx: Ctx,
+    space_id: str,
+    dominio: str | None = None,
+    contexto: str | None = None,
+    politicas: str | None = None,
+    default_mode: str | None = None,
+    agent_model: str = "",
+) -> dict[str, Any]:
+    """Cambia el perfil de IA del Área: solo lo que pases (`""` vacía un texto). `default_mode`:
+    brainstorm|critico|ejecutor|analista. Solo su dueño. Las preferencias de cada persona no se
+    tocan. Devuelve el perfil guardado."""
+    changes = _only_given(
+        dominio=dominio, contexto=contexto, politicas=politicas, default_mode=default_mode
+    )
+    if default_mode is not None:
+        # El backend no lo rechaza: pone el de siempre sin decirlo. Aquí, antes de guardar nada.
+        changes["default_mode"] = _validate(default_mode, AI_MODES, "default_mode")
+    client = _prepare(ctx, agent_model)
+    return {**await client.update_agent_profile(space_id, changes), "modes": list(AI_MODES)}
+
+
+_REMOTE = re.compile(r"^(?:(?:https?|ssh|git)://(?:[^@/]+@)?([^/:]+)(?::\d+)?/|git@([^:/]+):)(.+)$", re.I)
+
+
+def _repo_identity(url: str) -> str | None:
+    """`host/ruta` de un remoto, para saber si dos direcciones son el mismo repositorio: la web y la
+    de Git, con o sin `.git`, barra final o mayúsculas. None si no es un remoto (una carpeta)."""
+    m = _REMOTE.match(url.strip())
+    if m is None:
+        return None
+    path = m.group(3).split("?")[0].split("#")[0].strip("/").lower().removesuffix(".git")
+    return f"{(m.group(1) or m.group(2)).lower().removeprefix('www.')}/{path}" if path else None
+
+
+@mcp.tool(annotations=SOLO_LEE)
+async def list_space_repos(ctx: Ctx, space_id: str) -> list[dict[str, Any]]:
+    """Los repositorios registrados en el Área: id, url, provider y label. Los enlaces de una
+    tarjeta son otra cosa: `get_repo_links`."""
+    return await _prepare(ctx).list_space_repos(space_id)
+
+
+@mcp.tool(annotations=ACTUALIZA)
+async def add_space_repos(
+    ctx: Ctx, space_id: str, urls: list[str], agent_model: str = ""
+) -> dict[str, Any]:
+    """Registra repositorios en el Área, por su dirección web o de Git. Repetir no duplica: la web y
+    la de Git del mismo repo cuentan como una. Devuelve `repos` (el catálogo), `added`, `already`,
+    `pending` (sin dirección remota, p. ej. una carpeta local) y `errors` por repo."""
+    client = _prepare(ctx, agent_model)
+    repos = await client.list_space_repos(space_id)
+    known = {_repo_identity(str(r["url"])) for r in repos}
+    added: list[str] = []
+    already: list[str] = []
+    pending: list[str] = []
+    errors: list[dict[str, str]] = []
+    for url in (u.strip() for u in urls):
+        identity = _repo_identity(url)
+        if identity is None:
+            pending.append(url)
+        elif identity in known:
+            already.append(url)
+        else:
+            try:
+                repos = await client.register_space_repo(space_id, url)
+            except FoundryError as e:
+                errors.append({"url": url, "error": str(e)})
+                continue
+            known.add(identity)
+            added.append(url)
+    return {"repos": repos, "added": added, "already": already, "pending": pending, "errors": errors}
+
+
+@mcp.tool(annotations=BORRA)
+async def remove_space_repo(
+    ctx: Ctx, space_id: str, url: str, agent_model: str = ""
+) -> dict[str, Any]:
+    """Quita un repositorio del catálogo del Área (por su url o id). Los enlaces que ya tengan las
+    tarjetas a sus commits y PR se conservan. Devuelve `removed` y los `repos` que quedan."""
+    client = _prepare(ctx, agent_model)
+    identity = _repo_identity(url)
+    repos = await client.list_space_repos(space_id)
+    found = [r for r in repos if str(r["id"]) == url or str(r["url"]) == url] or [
+        r for r in repos if identity is not None and _repo_identity(str(r["url"])) == identity
+    ]
+    if not found:
+        raise FoundryError(f"El Área no tiene registrado «{url}». Los que hay: `list_space_repos`.")
+    if len(found) > 1:
+        cuales = "; ".join(f"{r['id']} ({r['url']})" for r in found)
+        raise FoundryError(f"Hay {len(found)} registros de ese repositorio; usa el id: {cuales}.")
+    return {"removed": found[0], "repos": await client.unregister_space_repo(space_id, str(found[0]["id"]))}
+
+
 # ── tools: tableros ──────────────────────────────────────────────────────────
 @mcp.tool(annotations=SOLO_LEE)
 async def list_board_presets(ctx: Ctx) -> list[dict[str, Any]]:
@@ -1038,6 +1233,120 @@ async def create_board(
 async def move_board_to_space(ctx: Ctx, initiative_id: str, space_id: str) -> dict[str, Any]:
     """Mueve un tablero **personal** a un Área de trabajo para compartirlo con el equipo."""
     return await _prepare(ctx).move_board(initiative_id, space_id)
+
+
+# ── ajustes generales de un tablero (FV-15) ──────────────────────────────────
+DETAIL_VIEWS = ("centro", "lado", "pagina")
+BOARD_TEMPLATES = ("kanban", "scrum")
+CARD_FIELDS = (
+    "responsable", "prioridad", "decisiones", "fecha", "puntos", "casos", "hilo", "adjuntos",
+    "padre", "etiquetas", "sprint",
+)  # fmt: skip
+
+
+def _board_settings(detail: dict[str, Any]) -> dict[str, Any]:
+    board = detail.get("board") or {}
+    shown = board.get("card_fields")
+    return {
+        "id": detail["id"],
+        "title": detail.get("title"),
+        "key": detail.get("key"),
+        "previous_keys": _previous_keys(detail),
+        "template": board.get("template"),
+        "detail_view": board.get("detail_view"),
+        "card_fields": list(CARD_FIELDS) if shown is None else shown,  # None = todos
+        "estimate_points": board.get("estimate_points"),
+        "sprint_weeks": board.get("sprint_weeks"),
+        "sprint_capacity": board.get("sprint_capacity"),
+    }
+
+
+@mcp.tool(annotations=SOLO_LEE)
+async def get_board_settings(ctx: Ctx, initiative_id: str) -> dict[str, Any]:
+    """Los ajustes generales de un tablero, sin sus tarjetas: title, key, previous_keys, template,
+    detail_view, card_fields, estimate_points, sprint_weeks y sprint_capacity (null = sin tope).
+    `options` trae los valores válidos, `can_edit` si tu rol deja cambiarlos y `sprints_in_use` si
+    los de sprint se están usando."""
+    client = _prepare(ctx)
+    detail = await client.get_initiative(initiative_id)
+    can_edit = True  # un tablero personal solo lo ve su dueño
+    if detail.get("space_id"):
+        me_id = (await client.me())["id"]
+        members = await client.list_members(str(detail["space_id"]))
+        can_edit = any(m["user_id"] == me_id and m["role"] in ("owner", "collaborator") for m in members)
+    board = detail.get("board") or {}
+    return {
+        **_board_settings(detail),
+        "can_edit": can_edit,
+        "sprints_in_use": board.get("template") == "scrum" or bool(board.get("has_sprints")),
+        "options": {
+            "template": list(BOARD_TEMPLATES),
+            "detail_view": list(DETAIL_VIEWS),
+            "card_fields": list(CARD_FIELDS),
+            "sprint_weeks": [1, 2, 3, 4],
+        },
+    }
+
+
+@mcp.tool(annotations=ACTUALIZA)
+async def edit_board_settings(
+    ctx: Ctx,
+    initiative_id: str,
+    title: str | None = None,
+    key: str | None = None,
+    template: str | None = None,
+    detail_view: str | None = None,
+    card_fields: list[str] | None = None,
+    estimate_points: bool | None = None,
+    sprint_weeks: int | None = None,
+    sprint_capacity: int | None = None,
+    agent_model: str = "",
+) -> dict[str, Any]:
+    """Cambia los ajustes de un tablero: solo lo que pases (valores en `get_board_settings`).
+
+    `key`: el prefijo de las claves, 2–6 letras o números; las claves viejas se siguen encontrando.
+    `detail_view` es la del tablero: la preferencia de cada persona gana. `sprint_capacity=0` quita
+    el tope. Tarjetas, columnas y enlaces no cambian. Devuelve los ajustes guardados.
+    """
+    changes: dict[str, Any] = {
+        k: v
+        for k, v in {
+            "title": title,
+            "template": template,
+            "detail_view": detail_view,
+            "card_fields": card_fields,
+            "estimate_points": estimate_points,
+            "sprint_weeks": sprint_weeks,
+            "sprint_capacity": sprint_capacity,
+        }.items()
+        if v is not None
+    }
+    if not changes and key is None:
+        raise FoundryError("No hay nada que cambiar: pasa al menos un ajuste.")
+    # El prefijo va por otra ruta: se comprueba aquí lo demás para no guardar solo la mitad.
+    if title is not None and not title.strip():
+        raise FoundryError("El tablero necesita un nombre.")
+    if template is not None:
+        changes["template"] = _validate(template, BOARD_TEMPLATES, "template")
+    if detail_view is not None:
+        changes["detail_view"] = _validate(detail_view, DETAIL_VIEWS, "detail_view")
+    if card_fields is not None:
+        changes["card_fields"] = [_validate(f, CARD_FIELDS, "card_fields") for f in card_fields]
+    if sprint_weeks is not None and not 1 <= sprint_weeks <= 4:
+        raise FoundryError("`sprint_weeks` va de 1 a 4.")
+    if sprint_capacity == 0:
+        changes["sprint_capacity"] = None
+    client = _prepare(ctx, agent_model)
+    if key is not None:  # primero: es lo que puede chocar con otro tablero del Área (409)
+        await client.rename_board_key(initiative_id, key)
+    if changes:
+        try:
+            await client.edit_board(initiative_id, changes)
+        except FoundryError as e:
+            if key is None:
+                raise
+            raise FoundryError(f"El prefijo sí se cambió; lo demás, no. {e}", status=e.status) from e
+    return _board_settings(await client.get_initiative(initiative_id))
 
 
 # ── tools: columnas del tablero (FNV-267) ─────────────────────────────────────
@@ -2996,7 +3305,8 @@ TOOLSETS: dict[str, tuple[str, ...]] = {
     # Trabajar tarjetas: leer el tablero, crearlas y moverlas, el hilo, los gates y los vínculos.
     "tableros": (
         "list_spaces", "list_boards", "list_all_boards", "get_board", "get_task", "search_tasks",
-        "list_board_presets", "create_board", "move_board_to_space", "create_task", "create_epic",
+        "list_board_presets", "create_board", "move_board_to_space", "get_board_settings",
+        "edit_board_settings", "create_task", "create_epic",
         "list_epics", "edit_task", "move_task", "transition_task", "delete_task",
         "set_task_hierarchy", "set_task_details", "set_task_labels", "link_tasks", "unlink_tasks",
         "get_task_links", "get_task_history", "review_task_proposal", "add_task_comment",
@@ -3005,6 +3315,11 @@ TOOLSETS: dict[str, tuple[str, ...]] = {
         "edit_criterion", "retire_criterion", "record_decision", "list_decisions",
         "review_decision", "edit_decision", "retire_decision", "link_repo", "unlink_repo",
         "get_repo_links",
+    ),
+    # Montar un proyecto: el Área, su ficha, su perfil de IA y sus repositorios.
+    "areas": (
+        "get_space", "create_space", "edit_space", "get_space_ai_profile", "edit_space_ai_profile",
+        "list_space_repos", "add_space_repos", "remove_space_repo",
     ),
     "qa": ("add_test_case", "list_test_cases", "mark_test_case", "list_test_executions"),
     "sprints": ("create_sprint", "start_sprint", "complete_sprint", "assign_task_to_sprint", "list_sprints"),
@@ -3032,6 +3347,12 @@ TITLES: dict[str, str] = {
     "list_spaces": "Listar Áreas", "list_boards": "Listar tableros", "list_all_boards": "Todos los tableros",
     "get_board": "Ver tablero", "get_task": "Ver tarjeta", "search_tasks": "Buscar tarjetas",
     "list_board_presets": "Plantillas de columnas", "create_board": "Crear tablero",
+    "get_space": "Ver Área", "create_space": "Crear Área", "edit_space": "Editar Área",
+    "get_space_ai_profile": "Ver perfil de IA del Área",
+    "edit_space_ai_profile": "Editar perfil de IA del Área",
+    "list_space_repos": "Repositorios del Área", "add_space_repos": "Registrar repositorios",
+    "remove_space_repo": "Quitar repositorio del Área",
+    "get_board_settings": "Ver ajustes del tablero", "edit_board_settings": "Cambiar ajustes del tablero",
     "move_board_to_space": "Mover tablero a un Área", "create_task": "Crear tarjeta",
     "create_epic": "Crear épica", "list_epics": "Listar épicas", "edit_task": "Editar tarjeta",
     "move_task": "Mover tarjeta", "transition_task": "Cambiar estado de tarjeta",

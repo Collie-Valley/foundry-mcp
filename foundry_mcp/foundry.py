@@ -128,6 +128,29 @@ class FoundryClient:
     async def list_spaces(self) -> list[dict[str, Any]]:
         return await self._list("GET", "/spaces")
 
+    async def create_space(self, name: str) -> dict[str, Any]:
+        return await self._obj("POST", "/spaces", json={"name": name})
+
+    async def edit_space(self, space_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+        """PATCH del nombre, la descripción o el icono; lo que no va no cambia (FNV-400)."""
+        return await self._obj("PATCH", f"/spaces/{space_id}", json=changes)
+
+    async def get_agent_profile(self, space_id: str) -> dict[str, Any]:
+        return await self._obj("GET", f"/spaces/{space_id}/agent-profile")
+
+    async def update_agent_profile(self, space_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+        """PUT, pero parcial: el backend deja como está lo que no va."""
+        return await self._obj("PUT", f"/spaces/{space_id}/agent-profile", json=changes)
+
+    async def list_space_repos(self, space_id: str) -> list[dict[str, Any]]:
+        return await self._list("GET", f"/spaces/{space_id}/repos")
+
+    async def register_space_repo(self, space_id: str, url: str) -> list[dict[str, Any]]:
+        return await self._list("POST", f"/spaces/{space_id}/repos", json={"url": url})
+
+    async def unregister_space_repo(self, space_id: str, repo_id: str) -> list[dict[str, Any]]:
+        return await self._list("DELETE", f"/spaces/{space_id}/repos/{repo_id}")
+
     async def list_members(self, space_id: str) -> list[dict[str, Any]]:
         return await self._list("GET", f"/spaces/{space_id}/members")
 
@@ -169,6 +192,13 @@ class FoundryClient:
         return await self._obj(
             "POST", f"/initiatives/{initiative_id}/move", json={"space_id": space_id}
         )
+
+    async def edit_board(self, initiative_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+        """PATCH de los ajustes del tablero (FNV-403); `sprint_capacity: null` la quita."""
+        return await self._obj("PATCH", f"/initiatives/{initiative_id}/board", json=changes)
+
+    async def rename_board_key(self, initiative_id: str, key: str) -> dict[str, Any]:
+        return await self._obj("POST", f"/initiatives/{initiative_id}/key", json={"key": key})
 
     # ── columnas del tablero (ADR-0014 E2·CRUD; en el MCP desde FNV-267) ──────
     # Las reglas (tope de 10, nombres sin repetir, ≥1 de entrada y ≥1 de cierre, y a dónde van
