@@ -284,7 +284,23 @@ class AccessTokenTests(IsolatedAsyncioTestCase):
             await server._prepare(self.ctx).me()
         self.assertIn("se revocó o caducó", str(err.exception))
         self.assertIn("`login`", str(err.exception))
+        with patch.dict(os.environ, {"FOUNDRY_TOKEN": recordada}), self.assertRaises(FoundryError):
+            await server._prepare(self.ctx).me()  # tampoco a la del entorno
         self.assertNotIn(recordada, self.vistos)
+
+    async def test_the_session_is_never_renewed_as_another_person(self) -> None:
+        """Ni con la recordada, ni con la del entorno: pregunta."""
+        ana, berta = _jwt(-10), _jwt(3600, sub="berta")
+        for entorno, llavero in ((berta, None), ("", berta)):
+            with self.subTest(entorno=bool(entorno)):
+                self.vistos.clear()
+                client = self._cliente(lambda r: httpx.Response(401, json={}))
+                self._entorno(client, token=entorno, llavero=llavero)
+                client.token = ana
+                self.ctx.elicit.return_value = SimpleNamespace(action="cancel", data=None)
+                with self.assertRaises(FoundryError):
+                    await server._prepare(self.ctx).me()
+                self.assertEqual(self.vistos, [ana])
 
     async def test_a_remembered_token_still_follows_what_another_window_remembered(self) -> None:
         """Si se marcó «recordar», manda lo que haya en el gestor de credenciales (FNV-134)."""

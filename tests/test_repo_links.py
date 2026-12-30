@@ -125,9 +125,11 @@ class RepoUrlTests(TestCase):
             ("[x] https://ana:clave@github.com/x/y listo", "[x] https://github.com/x/y listo"),
             ("https://ci.pe falló: avisar a ana@pe", "https://ci.pe falló: avisar a ana@pe"),
             ("[CI](https://ci.pe)[@ana](https://pe/ana)", "[CI](https://ci.pe)[@ana](https://pe/ana)"),
+            ("[https://a.pe](https://ana:clave@a.pe)", "[https://a.pe](https://a.pe)"),
+            ("https://a.pe,https://ana:clave@a.pe/2", "https://a.pe,https://a.pe/2"),
             ("a" * 50_000, "a" * 50_000),  # y sin tardar
         ):
-            self.assertEqual(datos_sin_clave({"nota": [escrito]}), {"nota": [limpio]})
+            self.assertEqual(datos_sin_clave({"curl": [escrito]}), {"curl": [limpio]})
 
 
 class CredentialsInRepoLinksTests(IsolatedAsyncioTestCase):
@@ -163,7 +165,7 @@ class CredentialsInRepoLinksTests(IsolatedAsyncioTestCase):
         self.assertIn('"rl1"', self.enviado[-1])  # la suya, no la última
 
     async def test_it_never_leaves_this_machine(self) -> None:
-        await server.link_repo(self.ctx, "ini", "t1", CON_CLAVE)
+        await server.link_repo(self.ctx, "ini", "t1", CON_CLAVE, title=f"Ver {CON_CLAVE}")
         await server.report_verification(self.ctx, "ini", "t1", "ok", url=CON_CLAVE)
         pasos = [f"[x] {CON_CLAVE}"]
         await server.report_progress(self.ctx, "ini", "t1", "x", checklist=pasos, repo_url=CON_CLAVE)
@@ -177,6 +179,9 @@ class CredentialsInRepoLinksTests(IsolatedAsyncioTestCase):
 
     async def test_only_the_link_asked_for_is_removed(self) -> None:
         """Una con la clave partida no pasa por otra, y dos ocultas no se quitan a la vez."""
+        for url in ("https://…", PARTIDA):
+            with self.assertRaises(FoundryError):
+                await server.link_repo(self.ctx, "ini", "t1", url)
         self.guardado = [
             {"id": "r1", "url": "https://ana:pa/ss@git.local/x/y/tree/@github.com/x/y"},
             {"id": "r2", "url": PARTIDA},

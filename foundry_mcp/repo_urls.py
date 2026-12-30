@@ -12,11 +12,14 @@ from typing import Any
 
 _URL = re.compile(r"([a-z][a-z0-9+.-]*)://(.*)", re.I | re.S)
 _SERVIDOR = re.compile(r"([^/?#]*)(.*)", re.S)
-_HOST_Y_PUERTO = re.compile(r"(?:\[[^\]]*\]|[^:\[\]]*)(?::(\d{1,5}))?")
-# Dentro de un texto acaba en el primer espacio o, si es un enlace de Markdown, en su paréntesis.
+_HOST_Y_PUERTO = re.compile(r"(?:\[[^\]]*\]|[^:\[\]]*)(?::([0-9]{1,5}))?")
+# Dentro de un texto acaba en el primer espacio, donde empieza otra o, si es un enlace de Markdown, en
+# su paréntesis.
+_INICIO = r"[a-z][a-z0-9+.-]{0,20}://"
 _EN_UN_TEXTO = re.compile(
-    r"(?<=\()[a-z][a-z0-9+.-]{0,20}://[^\s)]+|[a-z][a-z0-9+.-]{0,20}://\S+", re.I
+    rf"(?<=\(){_INICIO}(?:(?!{_INICIO})[^\s)])+|{_INICIO}(?:(?!{_INICIO})\S)+", re.I
 )
+OCULTA = "://…"
 
 
 def _partes(url: str) -> tuple[str, str, str, str] | None:
@@ -52,7 +55,7 @@ def sin_clave(url: str) -> str:
         return url
     esquema, usuario, host, resto = partes
     if clave_cortada(url):
-        return f"{esquema}://…"
+        return f"{esquema}{OCULTA}"
     nombre = usuario.partition(":")[0] if esquema.endswith("ssh") else ""
     return f"{esquema}://{f'{nombre}@' if nombre else ''}{host}{resto}"
 
@@ -66,7 +69,10 @@ def datos_sin_clave(value: Any, *, es_url: bool = False) -> Any:
             value = sin_clave(value)
         return _EN_UN_TEXTO.sub(lambda m: sin_clave(m.group()), value)
     if isinstance(value, dict):
-        return {k: datos_sin_clave(v, es_url=str(k).lower().endswith("url")) for k, v in value.items()}
+        return {
+            k: datos_sin_clave(v, es_url=str(k) == "url" or str(k).endswith("_url"))
+            for k, v in value.items()
+        }
     if isinstance(value, list):
         return [datos_sin_clave(v, es_url=es_url) for v in value]
     return value

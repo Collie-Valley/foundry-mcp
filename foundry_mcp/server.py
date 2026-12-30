@@ -37,8 +37,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from foundry_mcp import __version__
 from foundry_mcp.config import load_config
-from foundry_mcp.foundry import FoundryClient, FoundryError, is_access_token, set_agent_identity
-from foundry_mcp.repo_urls import clave_cortada, sin_clave
+from foundry_mcp.foundry import (
+    FoundryClient,
+    FoundryError,
+    account_of,
+    is_access_token,
+    set_agent_identity,
+)
+from foundry_mcp.repo_urls import OCULTA, clave_cortada, sin_clave
 
 # El contexto de cada llamada, con los parámetros que pide mypy estricto: un lifespan que no usamos
 # y el tipo de petición, que depende del transporte. El SDK lo inyecta reconociendo esta anotación,
@@ -355,6 +361,16 @@ async def _entrar(form: LoginForm) -> tuple[str, dict[str, Any]]:
     return token, me
 
 
+def _cambia_de_cuenta(usada: str | None, nueva: str) -> bool:
+    """¿Seguir con `nueva` sería cambiar de cuenta sin decirlo? Lo es si se sabe que son personas
+    distintas, y también si lo que falla es un token pegado solo para esta ventana: la otra sesión puede
+    más que él (acepta lo que propone la IA). Cambiar lo decide la persona (FV-21)."""
+    if usada is not None and usada == _token_suelto:
+        return True
+    de, a = account_of(usada), account_of(nueva)
+    return de is not None and a is not None and de != a
+
+
 async def _reauth(ctx: Ctx) -> str:
     """Devuelve un token FRESCO: overrides de entorno → keyring (si otro proceso ya renovó) →
     si no queda otra, elicitation (el diálogo de login)."""
@@ -363,18 +379,19 @@ async def _reauth(ctx: Ctx) -> str:
     if cfg.env_token:
         if client.token == cfg.env_token:  # es el que Foundry acaba de rechazar
             raise FoundryError(_TOKEN_DEL_ENTORNO_MUERTO)
-        return cfg.env_token
-    if cfg.env_email and cfg.env_password:
-        return await client.obtain_token(cfg.env_email, cfg.env_password)
+        if not _cambia_de_cuenta(client.token, cfg.env_token):
+            return cfg.env_token
+    elif cfg.env_email and cfg.env_password:
+        renovada = await client.obtain_token(cfg.env_email, cfg.env_password)
+        if not _cambia_de_cuenta(client.token, renovada):
+            return renovada
     # El gestor de credenciales ANTES del diálogo (FNV-134): con varias sesiones abiertas, la
     # primera que renueva guarda el token nuevo y las demás lo reutilizan de aquí — sin volver a
     # pedir la contraseña N veces. Solo sirve si es distinto del que acaba de fallar y sigue vivo.
-    # Pero si lo que falla es un token pegado solo para esta ventana, no: la sesión recordada puede más
-    # que él (acepta lo que propone la IA), así que cambiar a ella lo decide la persona (FV-21).
     stored = _keyring_get()
-    suelto = client.token is not None and client.token == _token_suelto
-    if stored and stored != client.token and _token_alive(stored) and not suelto:
-        return stored
+    if stored and stored != client.token and _token_alive(stored):
+        if not _cambia_de_cuenta(client.token, stored):
+            return stored
     motivo = _TOKEN_DE_ACCESO_MUERTO if is_access_token(client.token) else ""
     # En 2026-07-28 no se puede abrir el diálogo a mitad de una herramienta cualquiera: el que sabe
     # preguntar por el canal nuevo es `login`, que lo hace antes de su cuerpo (FNV-310).
@@ -1168,9 +1185,10 @@ _REMOTE = re.compile(r"^(?:(?:https?|ssh|git)://(?:[^@/]+@)?([^/:]+)(?::\d+)?/|g
 
 def _url_de_repo(url: str) -> str:
     """La dirección que se manda y con la que se compara: sin usuario ni clave (FV-21)."""
-    if clave_cortada(url):
+    if clave_cortada(url) or url.strip().endswith(OCULTA):
         raise FoundryError(
-            "Esa dirección parece llevar una clave y no se sabe dónde acaba. Pásala sin usuario ni clave."
+            "Esa dirección parece llevar una clave y no se sabe dónde acaba. Pásala sin usuario ni clave. "
+            "Si ya estaba guardada y sale como «https://…», quítala desde la web."
         )
     return sin_clave(url).strip()
 
@@ -2445,8 +2463,6 @@ async def unlink_repo(
     matches = [lk for lk in links if str(lk["url"]) == url]
     if not matches:
         raise FoundryError(f"La tarjeta {task_id} no tiene ningún repo vinculado con esa URL.")
-    if url.endswith("://…") and len(matches) > 1:  # ocultas: iguales a la vista, pero no lo son
-        raise FoundryError(f"Hay {len(matches)} vínculos con la dirección oculta. Quítalos desde la web.")
     remaining = links
     for lk in matches:
         remaining = await client.unlink_repo(initiative_id, task_id, str(lk["id"]))

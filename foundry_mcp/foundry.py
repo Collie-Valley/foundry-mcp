@@ -60,7 +60,7 @@ def is_access_token(token: str | None) -> bool:
     return token is not None and token.startswith("fdy_")
 
 
-def _account(token: str | None) -> str | None:
+def account_of(token: str | None) -> str | None:
     """De quién es una sesión, según su JWT (sin verificarlo: eso lo hace Foundry). None si no lo dice,
     como un token de acceso."""
     try:
@@ -150,7 +150,7 @@ class FoundryClient:
             # persona: la de otra cuenta, o la de quien antes usaba un token, puede poder más.
             if self.token is None or self.token == used:
                 self.token = await self.reauth()  # interactivo si hace falta
-            elif _account(used) is None or _account(used) != _account(self.token):
+            elif account_of(used) is None or account_of(used) != account_of(self.token):
                 raise FoundryError(
                     "Foundry rechazó la sesión con la que se pidió esto, y mientras tanto se abrió otra. "
                     "No se ha hecho: si sigue haciendo falta, pídelo otra vez."
@@ -422,7 +422,7 @@ class FoundryClient:
         return await self._list_clean(
             "POST",
             f"/initiatives/{initiative_id}/tasks/{task_id}/repo-links",
-            json={"url": sin_clave(url), "kind": kind, "title": title},
+            json=datos_sin_clave({"url": url, "kind": kind, "title": title}),
         )
 
     async def list_repo_links(self, initiative_id: str, task_id: str) -> list[dict[str, Any]]:
