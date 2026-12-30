@@ -198,7 +198,9 @@ token.
   nunca en un fichero.
 - El token de la sesión dura **24 horas** y no se renueva solo. Al caducar, el MCP mira primero el gestor de
   credenciales: si otra ventana ya renovó la sesión, la reutiliza sin preguntar. Con varias
-  ventanas abiertas, solo la primera pide entrar.
+  ventanas abiertas, solo la primera pide entrar. Si lo que dejó de valer es un token de acceso
+  pegado sin «recordar», no cambia a la sesión recordada, que puede hacer más cosas: vuelve a pedir
+  entrar.
 - `login` cambia de cuenta; `logout` olvida el token, en memoria y en el sistema.
 
 El diálogo usa *elicitation* de MCP. Si tu cliente no la soporta (OpenCode 1.18), entra una vez
@@ -216,8 +218,9 @@ Un token de acceso (`fdy_…`) entra sin diálogo y sin tu contraseña, y no cad
    marcando «recordar»: queda en el gestor de credenciales.
 
 Vale lo mismo que tu cuenta en las Áreas y los tableros, y lo que se hace con él queda como hecho por
-una IA. No abre la Consola, así que **las Novedades se siguen llevando con tu sesión**. Si se te
-escapa, revócalo en el mismo sitio: deja de valer en la siguiente petición.
+una IA. No abre la Consola, así que **las Novedades se siguen llevando con tu sesión**. Tampoco
+acepta ni descarta lo que propone la IA: eso lo hace una persona, en la web o entrando con su correo.
+Si se te escapa, revócalo en el mismo sitio: deja de valer en la siguiente petición.
 
 **Protocolo.** El servidor habla la revisión **2026-07-28** de MCP (sin `initialize` ni sesión de
 protocolo) y también las anteriores, con las que conectan hoy Claude Code, Codex y OpenCode. En
@@ -432,6 +435,8 @@ Si te hace falta algo, [abre una incidencia](https://github.com/Collie-Valley/fo
 | El servidor no arranca | `uv` no está en el PATH de tu cliente. Comprueba `uvx --version` en una terminal y reinicia el cliente. |
 | Pide entrar cada vez | No marcaste «recordar»: la sesión se queda solo en memoria. |
 | *«Este cliente no sabe abrir el diálogo…»* | Tu cliente no soporta *elicitation* (OpenCode 1.18). Entra una vez desde Claude Code o Codex marcando «recordar», o usa `FOUNDRY_TOKEN`. |
+| *«El token está mal copiado…»* | Lleva un espacio o un salto de línea en medio. Cópialo otra vez, entero. |
+| *«Foundry no acepta ese token…»* | Se revocó, caducó o le falta un trozo. No se ha guardado. Crea otro en Tu cuenta › Tokens de acceso. |
 | 403 al cambiar algo | La cuenta es observadora o no es miembro de esa Área. |
 | *«Las Novedades solo las escriben y publican quienes tienen en la Consola…»* | La cuenta no tiene en la Consola el rol Dueño o Contenido. No se ha tocado nada. |
 | `publish_novedad` dice que el cliente no sabe preguntar | Sin una persona que lo confirme no se publica. Publícala desde la Consola, en *Contenido › Novedades*. |

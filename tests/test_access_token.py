@@ -60,6 +60,7 @@ class AccessTokenTests(IsolatedAsyncioTestCase):
         for parche in (
             patch.dict(os.environ, {**SIN_CREDENCIALES, "FOUNDRY_TOKEN": token}),
             patch("foundry_mcp.server._client", client),
+            patch("foundry_mcp.server._token_suelto", None),
             patch("foundry_mcp.server._keyring_get", return_value=llavero),
             patch("foundry_mcp.server._agent_source", return_value="codex"),
         ):
@@ -99,7 +100,8 @@ class AccessTokenTests(IsolatedAsyncioTestCase):
         self._entorno(client, llavero=TOKEN)
         self.ctx.elicit.return_value = SimpleNamespace(action="accept", data=LoginForm(token="nuevo"))
         await server._prepare(self.ctx).me()
-        self.assertEqual(self.vistos, [TOKEN, "nuevo"])
+        # El pegado se comprueba antes de usarlo: por eso sale dos veces.
+        self.assertEqual(self.vistos, [TOKEN, "nuevo", "nuevo"])
 
     async def test_the_console_says_it_needs_the_session(self) -> None:
         client = self._cliente(lambda r: httpx.Response(403, json={"detail": "no"}))
@@ -116,6 +118,130 @@ class AccessTokenTests(IsolatedAsyncioTestCase):
         with self.assertRaises(FoundryError) as otro:
             await client.me()
         self.assertNotIn("Novedades", str(otro.exception))
+
+    # ── FV-21 ──
+    def _guardados(self) -> list[str]:
+        """Lo que se manda al gestor de credenciales."""
+        guardados: list[str] = []
+        parche = patch("foundry_mcp.server._keyring_set", side_effect=guardados.append)
+        parche.start()
+        self.addCleanup(parche.stop)
+        return guardados
+
+    async def _login(self, **campos: Any) -> str:
+        return await server.login(self.ctx, SimpleNamespace(action="accept", data=LoginForm(**campos)))  # type: ignore[arg-type]
+
+    async def test_a_badly_copied_token_is_not_shown_nor_sent(self) -> None:
+        partido = "fdy_primera-mitad\nsegunda-mitad"
+        client = self._cliente(lambda r: httpx.Response(200, json={}))
+        self._entorno(client)
+        guardados = self._guardados()
+        for malo in (partido, "fdy_primera-mitad segunda-mitad", "fdy_primera-mitad-ñ"):
+            with self.assertRaises(FoundryError) as err:
+                await self._login(token=malo, remember=True)
+            self.assertIn("mal copiado", str(err.exception))
+            self.assertNotIn("mitad", str(err.exception))
+        self.assertEqual((self.vistos, guardados), ([], []))
+        client.token = partido  # el que venga de FOUNDRY_TOKEN o del llavero, igual
+        with self.assertRaises(FoundryError) as err:
+            await client.me()
+        self.assertNotIn("mitad", str(err.exception))
+
+    async def test_a_request_that_cannot_be_built_does_not_quote_its_headers(self) -> None:
+        def revienta(_: httpx.Request) -> httpx.Response:
+            raise httpx.LocalProtocolError(f"Illegal header value b'Bearer {TOKEN}'")
+
+        client = self._cliente(revienta)
+        client.token = TOKEN
+        with self.assertRaises(FoundryError) as err:
+            await client.me()
+        self.assertNotIn(TOKEN, str(err.exception))
+        self.assertIsNone(err.exception.__cause__)  # tampoco por la traza
+
+    async def test_a_dead_pasted_token_is_neither_remembered_nor_used(self) -> None:
+        """Con otra sesión recordada, `login` decía «Sesión iniciada» con la otra."""
+        buena = _jwt(3600)
+        client = self._cliente(
+            lambda r: httpx.Response(401 if TOKEN in r.headers["Authorization"] else 200, json={})
+        )
+        self._entorno(client, llavero=buena)
+        guardados = self._guardados()
+        client.token = buena
+        with self.assertRaises(FoundryError) as err:
+            await self._login(token=TOKEN, remember=True)
+        self.assertIn("no acepta ese token", str(err.exception))
+        self.assertEqual((self.vistos, guardados, client.token), ([TOKEN], [], buena))
+
+    async def test_a_good_pasted_token_is_remembered_only_if_asked(self) -> None:
+        client = self._cliente(lambda r: httpx.Response(200, json={"display_name": "Ana", "email": "a@b.c"}))
+        self._entorno(client)
+        guardados = self._guardados()
+        self.assertIn("Ana", await self._login(token=TOKEN))
+        self.assertEqual(guardados, [])
+        await self._login(token=f"  {TOKEN}\n", remember=True)  # lo de los bordes se recorta
+        self.assertEqual((guardados, client.token), ([TOKEN], TOKEN))
+
+    async def test_revoking_a_pasted_token_does_not_fall_back_to_the_remembered_session(self) -> None:
+        """La sesión recordada puede más que el token (acepta propuestas): no se cambia sin decirlo."""
+        revocado = False
+        recordada = _jwt(3600)
+        client = self._cliente(
+            lambda r: httpx.Response(
+                401 if revocado and TOKEN in r.headers["Authorization"] else 200, json={}
+            )
+        )
+        self._entorno(client, llavero=recordada)
+        await self._login(token=TOKEN)
+        revocado = True
+        self.ctx.elicit.return_value = SimpleNamespace(action="cancel", data=None)
+        with self.assertRaises(FoundryError):
+            await server._prepare(self.ctx).me()
+        self.assertIn("se revocó o caducó", self.ctx.elicit.await_args.kwargs["message"])
+        self.ctx.protocol_version = "2026-07-28"  # aquí no puede preguntar: lo dice y manda a `login`
+        with self.assertRaises(FoundryError) as err:
+            await server._prepare(self.ctx).me()
+        self.assertIn("se revocó o caducó", str(err.exception))
+        self.assertIn("`login`", str(err.exception))
+        self.assertNotIn(recordada, self.vistos)
+
+    async def test_a_remembered_token_still_follows_what_another_window_remembered(self) -> None:
+        """Si se marcó «recordar», manda lo que haya en el gestor de credenciales (FNV-134)."""
+        revocado = False
+        client = self._cliente(
+            lambda r: httpx.Response(
+                401 if revocado and TOKEN in r.headers["Authorization"] else 200, json={}
+            )
+        )
+        renovada = _jwt(3600)
+        self._entorno(client, llavero=renovada)
+        self._guardados()
+        await self._login(token=TOKEN, remember=True)
+        revocado = True
+        await server._prepare(self.ctx).me()
+        self.assertEqual(self.vistos[-1], renovada)
+        self.ctx.elicit.assert_not_awaited()
+
+    async def test_what_a_token_cannot_do_is_told_as_such(self) -> None:
+        cuerpo: dict[str, Any] = {}
+        client = self._cliente(lambda r: httpx.Response(403, json=cuerpo))
+        self._entorno(client, token=TOKEN)
+        # Lo dice el servidor, en el idioma de la cuenta.
+        for motivo in (
+            "Con un token de acceso no se puede: entra con tu cuenta",
+            "You can't do this with an access token: sign in with your account",
+            "Com um token de acesso não dá: entre com a sua conta",
+        ):
+            cuerpo = {"detail": motivo}
+            with self.assertRaises(FoundryError) as err:
+                await server._prepare(self.ctx).me()
+            self.assertIn(motivo, str(err.exception))
+            self.assertIn("una persona", str(err.exception))
+            self.assertNotIn("observador", str(err.exception))
+        # Un 403 por el rol se sigue contando igual, también con un token.
+        cuerpo = {"error": {"message": "El rol observador no puede modificar el tablero"}}
+        with self.assertRaises(FoundryError) as err:
+            await client.me()
+        self.assertIn("no es miembro", str(err.exception))
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ from mcp.server.mcpserver import Elicit
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
 from foundry_mcp import server
-from foundry_mcp.foundry import FoundryError
+from foundry_mcp.foundry import FoundryClient, FoundryError
 from foundry_mcp.server import ConfirmForm, LoginForm, PublicarForm, RetirarForm
 
 PREGUNTA: Any = SimpleNamespace(client_capabilities=SimpleNamespace(elicitation=SimpleNamespace()))
@@ -104,6 +104,7 @@ class ReauthOn2026Tests(IsolatedAsyncioTestCase):
         with (
             patch.dict(os.environ, SIN_CREDENCIALES),
             patch("foundry_mcp.server._keyring_get", return_value=None),
+            patch("foundry_mcp.server._client", AsyncMock(spec=FoundryClient, token=None)),
         ):
             self.assertEqual(await server._reauth(ctx), "nuevo")
         ctx.elicit.assert_awaited_once()

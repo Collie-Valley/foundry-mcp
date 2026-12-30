@@ -163,12 +163,18 @@ class BoardSettingsTests(_Base):
     async def test_a_bad_value_changes_nothing_not_even_the_key(self) -> None:
         for malo in (
             {"detail_view": "techo"}, {"template": "x"}, {"card_fields": ["x"]},
-            {"sprint_weeks": 9}, {"title": " "},
+            {"sprint_weeks": 9}, {"title": " "}, {"title": "x" * 121}, {"sprint_capacity": 1000},
+            {"sprint_capacity": -1},
         ):  # fmt: skip
             with self.assertRaises(FoundryError):
                 await server.edit_board_settings(CTX, "b1", key="NEW", **malo)  # type: ignore[arg-type]
         self.client.rename_board_key.assert_not_awaited()
         self.client.edit_board.assert_not_awaited()
+
+    async def test_the_longest_name_goes_through(self) -> None:
+        """El servidor junta los espacios antes de contar: aquí se cuenta igual."""
+        await server.edit_board_settings(CTX, "b1", title=f"  {'x' * 60}    {'y' * 59} ", sprint_capacity=999)
+        self.client.edit_board.assert_awaited_once()
 
     async def test_a_half_saved_change_is_told(self) -> None:
         self.client.edit_board.side_effect = FoundryError("422", status=422)

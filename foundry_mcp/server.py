@@ -328,16 +328,29 @@ _TOKEN_DEL_ENTORNO_MUERTO = (
 )
 
 
+_TOKEN_DE_ACCESO_MUERTO = (
+    "Foundry ya no acepta el token de acceso con el que entraste: se revocó o caducó. "
+)
+
+# El token de acceso pegado en el diálogo sin «recordar»: vale para esta ventana y nada más.
+_token_suelto: str | None = None
+
+
 async def _token_desde(form: LoginForm) -> str:
-    """Del formulario de login a un token: el pegado tal cual, o el que da email + contraseña."""
+    """Del formulario de login a un token: el pegado, si Foundry lo acepta, o el que da email +
+    contraseña. Se recuerda después de comprobarlo, para no pisar uno bueno con uno muerto (FV-21)."""
+    global _token_suelto
+    client = _get_client()
     if form.token.strip():
         token = form.token.strip()
+        await client.check_token(token)
     elif form.email.strip() and form.password:
-        token = await _get_client().obtain_token(form.email.strip(), form.password)
+        token = await client.obtain_token(form.email.strip(), form.password)
     else:
         raise FoundryError("Faltan datos: email + contraseña, o un token.")
     if form.remember:
         _keyring_set(token)
+    _token_suelto = token if is_access_token(token) and not form.remember else None
     return token
 
 
@@ -355,26 +368,30 @@ async def _reauth(ctx: Ctx) -> str:
     # El gestor de credenciales ANTES del diálogo (FNV-134): con varias sesiones abiertas, la
     # primera que renueva guarda el token nuevo y las demás lo reutilizan de aquí — sin volver a
     # pedir la contraseña N veces. Solo sirve si es distinto del que acaba de fallar y sigue vivo.
+    # Pero si lo que falla es un token pegado solo para esta ventana, no: la sesión recordada puede más
+    # que él (acepta lo que propone la IA), así que cambiar a ella lo decide la persona (FV-21).
     stored = _keyring_get()
-    if stored and stored != client.token and _token_alive(stored):
+    suelto = client.token is not None and client.token == _token_suelto
+    if stored and stored != client.token and _token_alive(stored) and not suelto:
         return stored
+    motivo = _TOKEN_DE_ACCESO_MUERTO if is_access_token(client.token) else ""
     # En 2026-07-28 no se puede abrir el diálogo a mitad de una herramienta cualquiera: el que sabe
     # preguntar por el canal nuevo es `login`, que lo hace antes de su cuerpo (FNV-310).
     if _sin_canal_de_vuelta(ctx):
         raise FoundryError(
-            "No hay sesión con Foundry, o ha caducado. Llama a la herramienta `login` (abre el "
-            "diálogo para entrar) y repite lo que ibas a hacer."
+            (motivo or "No hay sesión con Foundry, o ha caducado. ")
+            + "Llama a la herramienta `login` (abre el diálogo para entrar) y repite lo que ibas a hacer."
         )
     # Interactivo: el cliente muestra el diálogo de login.
     try:
         result = await ctx.elicit(
-            message=f"Inicia sesión en Foundry ({cfg.api_base}): {_COMO_ENTRAR}",
+            message=f"{motivo}Inicia sesión en Foundry ({cfg.api_base}): {_COMO_ENTRAR}",
             schema=LoginForm,
         )
     except Exception as e:  # cliente MCP sin soporte de elicitation
-        raise FoundryError(_SIN_DIALOGO) from e
+        raise FoundryError(motivo + _SIN_DIALOGO) from e
     if result.action != "accept" or result.data is None:
-        raise FoundryError(_LOGIN_CANCELADO)
+        raise FoundryError(motivo + _LOGIN_CANCELADO)
     return await _token_desde(result.data)
 
 
@@ -1147,6 +1164,28 @@ async def edit_space_ai_profile(
 _REMOTE = re.compile(r"^(?:(?:https?|ssh|git)://(?:[^@/]+@)?([^/:]+)(?::\d+)?/|git@([^:/]+):)(.+)$", re.I)
 
 
+_DIRECCION = re.compile(r"(https?|git|ssh)://([^/?#]*)(.*)", re.I | re.S)
+
+
+def _sin_clave(url: str) -> str:
+    """La dirección sin el usuario ni la clave que lleve (FV-21), igual que la guarda Foundry (FV-20):
+    así no sale de este equipo, y se reconoce la que ya estaba enlazada. En `ssh` se conserva el
+    usuario, que hace falta para conectar. Lo que no es una dirección vuelve como estaba."""
+    url = url.strip()
+    m = _DIRECCION.fullmatch(url)
+    if m is None:
+        return url
+    scheme, authority, rest = m.group(1).lower(), m.group(2), m.group(3)
+    # Una clave con `/`, `?` o `#` sin codificar corta la dirección antes de la `@`.
+    if "@" not in authority and "@" in rest and re.search(r":\D", authority):
+        raise FoundryError(
+            "Esa dirección parece llevar una clave y no se sabe dónde acaba. Pásala sin usuario ni clave."
+        )
+    userinfo, _, host = authority.rpartition("@")
+    user = userinfo.partition(":")[0] if scheme == "ssh" else ""
+    return f"{scheme}://{f'{user}@' if user else ''}{host}{rest}"
+
+
 def _repo_identity(url: str) -> str | None:
     """`host/ruta` de un remoto, para saber si dos direcciones son el mismo repositorio: la web y la
     de Git, con o sin `.git`, barra final o mayúsculas. None si no es un remoto (una carpeta)."""
@@ -1178,7 +1217,12 @@ async def add_space_repos(
     already: list[str] = []
     pending: list[str] = []
     errors: list[dict[str, str]] = []
-    for url in (u.strip() for u in urls):
+    for raw in urls:
+        try:
+            url = _sin_clave(raw)
+        except FoundryError as e:
+            errors.append({"url": f"{raw.strip().partition('://')[0]}://…", "error": str(e)})
+            continue
         identity = _repo_identity(url)
         if identity is None:
             pending.append(url)
@@ -1202,6 +1246,7 @@ async def remove_space_repo(
     """Quita un repositorio del catálogo del Área (por su url o id). Los enlaces que ya tengan las
     tarjetas a sus commits y PR se conservan. Devuelve `removed` y los `repos` que quedan."""
     client = _prepare(ctx, agent_model)
+    url = _sin_clave(url)
     identity = _repo_identity(url)
     repos = await client.list_space_repos(space_id)
     found = [r for r in repos if str(r["id"]) == url or str(r["url"]) == url] or [
@@ -1256,6 +1301,9 @@ async def move_board_to_space(ctx: Ctx, initiative_id: str, space_id: str) -> di
 
 
 # ── ajustes generales de un tablero (FV-15) ──────────────────────────────────
+# Los límites del servidor: el prefijo va por otra ruta, y lo que rechace después se queda a medias.
+BOARD_TITLE_MAX = 120
+SPRINT_CAPACITY_MAX = 999
 DETAIL_VIEWS = ("centro", "lado", "pagina")
 BOARD_TEMPLATES = ("kanban", "scrum")
 CARD_FIELDS = (
@@ -1346,6 +1394,8 @@ async def edit_board_settings(
     # El prefijo va por otra ruta: se comprueba aquí lo demás para no guardar solo la mitad.
     if title is not None and not title.strip():
         raise FoundryError("El tablero necesita un nombre.")
+    if title is not None and len(" ".join(title.split())) > BOARD_TITLE_MAX:
+        raise FoundryError(f"El nombre del tablero admite hasta {BOARD_TITLE_MAX} caracteres.")
     if template is not None:
         changes["template"] = _validate(template, BOARD_TEMPLATES, "template")
     if detail_view is not None:
@@ -1354,6 +1404,8 @@ async def edit_board_settings(
         changes["card_fields"] = [_validate(f, CARD_FIELDS, "card_fields") for f in card_fields]
     if sprint_weeks is not None and not 1 <= sprint_weeks <= 4:
         raise FoundryError("`sprint_weeks` va de 1 a 4.")
+    if sprint_capacity is not None and not 0 <= sprint_capacity <= SPRINT_CAPACITY_MAX:
+        raise FoundryError(f"`sprint_capacity` va de 1 a {SPRINT_CAPACITY_MAX} puntos (0 quita el tope).")
     if sprint_capacity == 0:
         changes["sprint_capacity"] = None
     client = _prepare(ctx, agent_model)
@@ -1770,6 +1822,15 @@ async def add_task_entry(
     )
 
 
+def _mismo_enlace(link: dict[str, Any], url: str) -> bool:
+    """¿Es `url` (ya sin clave) la de este vínculo? Uno antiguo puede conservar la suya."""
+    guardada = str(link.get("url"))
+    try:
+        return url in (guardada, _sin_clave(guardada))
+    except FoundryError:  # una dirección antigua que no se sabe leer
+        return False
+
+
 async def _ensure_repo_link(
     client: FoundryClient,
     initiative_id: str,
@@ -1784,8 +1845,9 @@ async def _ensure_repo_link(
     avance que la cuenta citan el mismo commit. Ese 400 se llevaba por delante el avance entero, que
     era lo que importaba guardar (salió cerrando FNV-317).
     """
+    repo_url = _sin_clave(repo_url)
     links = await client.list_repo_links(initiative_id, task_id)
-    if any(lk.get("url") == repo_url for lk in links):
+    if any(_mismo_enlace(lk, repo_url) for lk in links):
         return links
     return await client.link_repo(initiative_id, task_id, repo_url, kind, title)
 
@@ -1798,7 +1860,7 @@ async def _repo_meta(
     if not repo_url:
         return {}
     await _ensure_repo_link(client, initiative_id, task_id, repo_url, kind)
-    return {"repo_url": repo_url}
+    return {"repo_url": _sin_clave(repo_url)}
 
 
 @mcp.tool(annotations=CREA)
@@ -1880,7 +1942,7 @@ async def report_verification(
     st = _validate(status, VERIFICATION_STATUSES, "status")
     meta: dict[str, Any] = {"status": st}
     if url:
-        meta["url"] = url
+        meta["url"] = _sin_clave(url)
     return await _add_agent_comment(
         ctx,
         initiative_id,
@@ -1932,9 +1994,10 @@ async def record_decision(
     repo_link_id: str | None = None
     if repo_url:
         # Reusa el vínculo de repo (ADR-0016): lo crea si no estaba y toma su id.
+        repo_url = _sin_clave(repo_url)
         links = await _ensure_repo_link(client, initiative_id, task_id, repo_url)
         repo_link_id = next(
-            (lk["id"] for lk in links if lk.get("url") == repo_url),
+            (lk["id"] for lk in links if _mismo_enlace(lk, repo_url)),
             links[-1]["id"] if links else None,
         )
     result = await client.add_task_decision(
@@ -2397,7 +2460,8 @@ async def unlink_repo(
     """
     client = _prepare(ctx, agent_model)
     links = await client.list_repo_links(initiative_id, task_id)
-    matches = [lk for lk in links if str(lk["url"]) == url]
+    url = _sin_clave(url)
+    matches = [lk for lk in links if _mismo_enlace(lk, url)]
     if not matches:
         raise FoundryError(f"La tarjeta {task_id} no tiene ningún repo vinculado con esa URL.")
     remaining = links

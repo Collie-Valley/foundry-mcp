@@ -56,6 +56,17 @@ def is_access_token(token: str | None) -> bool:
     return token is not None and token.startswith("fdy_")
 
 
+def _bearer(token: str) -> dict[str, str]:
+    """La cabecera de la sesión. Un token con un salto de línea, un espacio o una letra rara en medio
+    está mal copiado: se dice aquí, sin enseñarlo, porque httpx lo escribiría entero en su error."""
+    if not re.fullmatch(r"[!-~]+", token):
+        raise FoundryError(
+            "El token está mal copiado: lleva un espacio, un salto de línea o una letra que no va. "
+            "Cópialo otra vez, entero, en `login` o en `FOUNDRY_TOKEN`."
+        )
+    return {"Authorization": f"Bearer {token}"}
+
+
 class FoundryClient:
     """Envuelve la API v1 de Foundry. El token lo provee `reauth` (inyectado por el servidor)."""
 
@@ -76,15 +87,28 @@ class FoundryClient:
         token: str = r.json()["access_token"]
         return token
 
-    async def _ensure_token(self) -> None:
+    async def check_token(self, token: str) -> None:
+        """¿Acepta Foundry este token? Lo pregunta sin tocar la sesión que haya ni reautenticar: así un
+        token muerto no se guarda, ni queda tapado por otra sesión recordada."""
+        r = await self._send("GET", "/me", _bearer(token))
+        if r.status_code == 401:
+            raise FoundryError(
+                "Foundry no acepta ese token: se revocó, caducó o está mal copiado. No se ha guardado, y "
+                "si ya había una sesión abierta, sigue siendo la misma.",
+                status=401,
+            )
+        if r.status_code >= 400:
+            raise FoundryError(_error_message(r), status=r.status_code)
+
+    async def _ensure_token(self) -> str:
         if self.token is None:
             if self.reauth is None:
                 raise FoundryError("No hay sesión. Usa la herramienta `login` para iniciar sesión.")
             self.token = await self.reauth()
+        return self.token
 
     async def _req(self, method: str, path: str, **kw: Any) -> httpx.Response:
-        await self._ensure_token()
-        headers = {"Authorization": f"Bearer {self.token}"}
+        headers = _bearer(await self._ensure_token())
         source = _agent_source.get()
         model = _agent_model.get()
         if source:
@@ -94,7 +118,7 @@ class FoundryClient:
         r = await self._send(method, path, headers, **kw)
         if r.status_code == 401 and self.reauth is not None:  # token expirado/ inválido
             self.token = await self.reauth()  # reautentica (interactivo si hace falta) y reintenta
-            headers["Authorization"] = f"Bearer {self.token}"
+            headers |= _bearer(self.token)
             r = await self._send(method, path, headers, **kw)
         if r.status_code == 403 and path.startswith("/console") and is_access_token(self.token):
             raise FoundryError(
@@ -103,7 +127,8 @@ class FoundryClient:
                 status=403,
             )
         if r.status_code >= 400:
-            raise FoundryError(_error_message(r), status=r.status_code)
+            message = _error_message(r, access_token=is_access_token(self.token))
+            raise FoundryError(message, status=r.status_code)
         return r
 
     async def _send(self, method: str, path: str, headers: dict[str, str], **kw: Any) -> httpx.Response:
@@ -114,6 +139,11 @@ class FoundryClient:
             return await self._c.request(method, f"{self._base}{path}", headers=headers, **kw)
         except httpx.TimeoutException as e:
             raise FoundryError(f"Foundry no respondió a tiempo ({self._base}): {e!r}.") from e
+        except httpx.LocalProtocolError:  # su texto cita la cabecera que no vale: podría ser el token
+            raise FoundryError(
+                f"No se pudo preparar la petición a Foundry ({self._base}): lleva un dato que no puede "
+                "viajar en una cabecera."
+            ) from None
         except httpx.HTTPError as e:
             raise FoundryError(f"No se pudo hablar con Foundry ({self._base}): {e!r}.") from e
 
@@ -851,8 +881,9 @@ def _board_body(
     return body
 
 
-def _error_message(r: httpx.Response) -> str:
-    """Construye un mensaje de error accionable a partir de la respuesta (usa `detail` si viene)."""
+def _error_message(r: httpx.Response, *, access_token: bool = False) -> str:
+    """Construye un mensaje de error accionable a partir de la respuesta (usa `detail` si viene).
+    `access_token`: la petición iba con un token de acceso, que no abre todo (FV-10)."""
     detail: Any = None
     try:
         body = r.json()
@@ -876,6 +907,9 @@ def _error_message(r: httpx.Response) -> str:
         404: "no encontrado (¿id correcto? ¿la cuenta ve ese tablero/espacio?)",
         422: "cuerpo inválido",
     }.get(r.status_code, "")
+    # El motivo llega en el idioma de la cuenta, y en los tres dice «token»; el del rol, nunca.
+    if r.status_code == 403 and access_token and "token" in str(detail).lower():
+        hint = "eso lo hace una persona en la web de Foundry, o tras entrar con su correo (`login`)"
     tail = f" — {hint}" if hint else ""
     return f"Foundry API {r.status_code}: {detail}{tail}"
 
