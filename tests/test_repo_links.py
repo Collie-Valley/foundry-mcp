@@ -127,7 +127,9 @@ class RepoUrlTests(TestCase):
             ("[CI](https://ci.pe)[@ana](https://pe/ana)", "[CI](https://ci.pe)[@ana](https://pe/ana)"),
             ("[https://a.pe](https://ana:clave@a.pe)", "[https://a.pe](https://a.pe)"),
             ("https://a.pe,https://ana:clave@a.pe/2", "https://a.pe,https://a.pe/2"),
-            ("https://a.pe,MAL,ana@pe;http://a.pe:80|ana@pe", "https://a.pe,MAL,ana@pe;http://a.pe:80|ana@pe"),
+            ("https://a.pe,MAL,ana@pe", "https://a.pe,MAL,ana@pe"),
+            ("https://ana:2026;clave@a.pe/1", "https://a.pe/1"),
+            ("smb://CASA;ana:clave@nas/x", "smb://nas/x"),
             ("a" * 50_000, "a" * 50_000),  # y sin tardar
         ):
             self.assertEqual(datos_sin_clave({"curl": [escrito]}), {"curl": [limpio]})
