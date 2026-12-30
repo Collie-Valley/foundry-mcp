@@ -1235,7 +1235,7 @@ async def remove_space_repo(
     """Quita un repositorio del catálogo del Área (por su url o id). Los enlaces que ya tengan las
     tarjetas a sus commits y PR se conservan. Devuelve `removed` y los `repos` que quedan."""
     client = _prepare(ctx, agent_model)
-    url = sin_clave(url).strip()
+    url = _url_de_repo(url)
     identity = _repo_identity(url)
     repos = await client.list_space_repos(space_id)
     found = [r for r in repos if str(r["id"]) == url or str(r["url"]) == url] or [
@@ -2441,10 +2441,12 @@ async def unlink_repo(
     """
     client = _prepare(ctx, agent_model)
     links = await client.list_repo_links(initiative_id, task_id)
-    url = sin_clave(url).strip()
+    url = _url_de_repo(url)
     matches = [lk for lk in links if str(lk["url"]) == url]
     if not matches:
         raise FoundryError(f"La tarjeta {task_id} no tiene ningún repo vinculado con esa URL.")
+    if url.endswith("://…") and len(matches) > 1:  # ocultas: iguales a la vista, pero no lo son
+        raise FoundryError(f"Hay {len(matches)} vínculos con la dirección oculta. Quítalos desde la web.")
     remaining = links
     for lk in matches:
         remaining = await client.unlink_repo(initiative_id, task_id, str(lk["id"]))

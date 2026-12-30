@@ -13,7 +13,10 @@ from typing import Any
 _URL = re.compile(r"([a-z][a-z0-9+.-]*)://(.*)", re.I | re.S)
 _SERVIDOR = re.compile(r"([^/?#]*)(.*)", re.S)
 _HOST_Y_PUERTO = re.compile(r"(?:\[[^\]]*\]|[^:\[\]]*)(?::(\d{1,5}))?")
-_EN_UN_TEXTO = re.compile(r"[a-z][a-z0-9+.-]*://\S+", re.I)
+# Dentro de un texto acaba en el primer espacio o, si es un enlace de Markdown, en su paréntesis.
+_EN_UN_TEXTO = re.compile(
+    r"(?<=\()[a-z][a-z0-9+.-]{0,20}://[^\s)]+|[a-z][a-z0-9+.-]{0,20}://\S+", re.I
+)
 
 
 def _partes(url: str) -> tuple[str, str, str, str] | None:
@@ -27,41 +30,43 @@ def _partes(url: str) -> tuple[str, str, str, str] | None:
 
 
 def clave_cortada(url: str) -> bool:
-    """¿Lleva una clave con `/`, `?` o `#` sin codificar, que corta la dirección antes de la `@`? Se
-    nota en que el «puerto» no es un puerto. No se sabe a ciencia cierta dónde acaba."""
+    """¿Puede llevar una clave con `/`, `?` o `#` sin codificar, que corta la dirección antes de la `@`?
+    Se nota en que hay otra `@` detrás y, delante, ya una clave o un «puerto» que no lo es. No se sabe
+    a ciencia cierta dónde acaba."""
     partes = _partes(url)
     if partes is None:
         return False
-    esquema, usuario, host, resto = partes
-    if "@" not in resto or (esquema.endswith("ssh") and usuario):
-        return False  # `ssh://git@servidor:equipo/repo` se escribe así
+    _, usuario, host, resto = partes
+    if "@" not in resto:
+        return False
     m = _HOST_Y_PUERTO.fullmatch(host)
-    return m is None or int(m.group(1) or 0) > 65535
+    return ":" in usuario or m is None or int(m.group(1) or 0) > 65535
 
 
 def sin_clave(url: str) -> str:
     """La dirección, limpia. En `ssh` se conserva el usuario, que hace falta para conectar. Si la clave
-    corta la dirección, el servidor es lo que sigue a la `@`; con varias no se sabe, y se oculta
-    (`https://…`) en vez de adivinarla. Lo que no es una dirección vuelve como estaba."""
+    corta la dirección, no se sabe dónde acaba y se oculta (`https://…`): adivinarlo podía hacerla
+    pasar por otro repositorio. Lo que no es una dirección vuelve como estaba."""
     partes = _partes(url)
     if partes is None:
         return url
     esquema, usuario, host, resto = partes
     if clave_cortada(url):
-        usuario, host, resto = host, "", resto.partition("@")[2]
-        if "@" in resto:
-            return f"{esquema}://…"
+        return f"{esquema}://…"
     nombre = usuario.partition(":")[0] if esquema.endswith("ssh") else ""
     return f"{esquema}://{f'{nombre}@' if nombre else ''}{host}{resto}"
 
 
-def datos_sin_clave(value: Any) -> Any:
-    """Lo mismo con cada dirección que haya dentro de un JSON, también en mitad de un texto: un paso
-    del checklist es «[x] https://…»."""
+def datos_sin_clave(value: Any, *, es_url: bool = False) -> Any:
+    """Lo mismo con cada dirección que haya dentro de un JSON. En un campo `url` o `*_url`, el valor
+    entero es la dirección; en un texto, como un paso del checklist («[x] https://…»), cada una acaba
+    en el primer espacio y lo demás no se toca."""
     if isinstance(value, str):
-        return _EN_UN_TEXTO.sub(lambda m: sin_clave(m.group()), sin_clave(value))
+        if es_url:
+            value = sin_clave(value)
+        return _EN_UN_TEXTO.sub(lambda m: sin_clave(m.group()), value)
     if isinstance(value, dict):
-        return {k: datos_sin_clave(v) for k, v in value.items()}
+        return {k: datos_sin_clave(v, es_url=str(k).lower().endswith("url")) for k, v in value.items()}
     if isinstance(value, list):
-        return [datos_sin_clave(v) for v in value]
+        return [datos_sin_clave(v, es_url=es_url) for v in value]
     return value

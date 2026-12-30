@@ -14,7 +14,7 @@ import httpx
 
 from foundry_mcp import server
 from foundry_mcp.foundry import FoundryClient, FoundryError
-from foundry_mcp.repo_urls import clave_cortada, sin_clave
+from foundry_mcp.repo_urls import clave_cortada, datos_sin_clave, sin_clave
 
 URL = "https://github.com/acme/repo/commit/5cb22aa"
 
@@ -105,18 +105,29 @@ class RepoUrlTests(TestCase):
             self.assertEqual(sin_clave(escrita), limpia)
             self.assertFalse(clave_cortada(escrita), escrita)
 
-    def test_a_password_that_cuts_the_address_never_survives(self) -> None:
-        for escrita, limpia in (
-            ("https://ana:cla/ve@github.com/x/y", "https://github.com/x/y"),
-            ("https://ana:7abc#de@github.com/x/y", "https://github.com/x/y"),
-            ("https://ana:#7cla@github.com/x/y", "https://github.com/x/y"),
-            ("https://ana:99999/cla@github.com/x/y", "https://github.com/x/y"),
-            # Con dos `@` no se sabe cuál es el servidor: si se adivina, puede pasar por otro repo.
-            ("https://ana:cla/ve@github.com/x/tree/@otro.pe/x/y", "https://…"),
-            ("ssh://git:7abc/def@github.com/x/y", "ssh://git@github.com/x/y"),
+    def test_an_address_cut_by_its_password_is_hidden(self) -> None:
+        """No se sabe dónde acaba la clave. Si se adivina, puede quedar un trozo o pasar por otro repo."""
+        for escrita in (
+            "https://ana:cla/ve@github.com/x/y",
+            "https://ana:7abc#de@github.com/x/y",
+            "https://ana:#7cla@github.com/x/y",
+            "https://ana:c@la/ve@github.com/x/y",
+            "https://ana:99999/cla@github.com/x/y",
+            "https://ana:cla/ve@github.com/x/tree/@otro.pe/x/y",
         ):
             self.assertTrue(clave_cortada(escrita), escrita)
-            self.assertEqual(sin_clave(escrita), limpia)
+            self.assertEqual(sin_clave(escrita), "https://…")
+        for escrita in ("ssh://git:7abc/def@github.com/x/y", "ssh://ana@casa.pe:7abc/def@github.com/x/y"):
+            self.assertEqual(sin_clave(escrita), "ssh://…")
+
+    def test_inside_a_text_an_address_ends_at_the_first_space(self) -> None:
+        for escrito, limpio in (
+            ("[x] https://ana:clave@github.com/x/y listo", "[x] https://github.com/x/y listo"),
+            ("https://ci.pe falló: avisar a ana@pe", "https://ci.pe falló: avisar a ana@pe"),
+            ("[CI](https://ci.pe)[@ana](https://pe/ana)", "[CI](https://ci.pe)[@ana](https://pe/ana)"),
+            ("a" * 50_000, "a" * 50_000),  # y sin tardar
+        ):
+            self.assertEqual(datos_sin_clave({"nota": [escrito]}), {"nota": [limpio]})
 
 
 class CredentialsInRepoLinksTests(IsolatedAsyncioTestCase):
@@ -158,11 +169,28 @@ class CredentialsInRepoLinksTests(IsolatedAsyncioTestCase):
         await server.report_progress(self.ctx, "ini", "t1", "x", checklist=pasos, repo_url=CON_CLAVE)
         await server.add_task_entry(self.ctx, "ini", "t1", "x", meta={"mas": [{"url": CON_CLAVE}]})
         out = await server.add_space_repos(self.ctx, "a1", [CON_CLAVE, PARTIDA])
-        self.assertEqual((out["added"], [e["url"] for e in out["errors"]]), ([URL], ["https://github.com/x/y"]))
+        self.assertEqual((out["added"], [e["url"] for e in out["errors"]]), ([URL], ["https://…"]))
         with self.assertRaises(FoundryError):
             await server.link_repo(self.ctx, "ini", "t1", PARTIDA)
         self.assertIn("acme/repo", str(self.enviado))
         self.assertNotIn("inventada", f"{self.enviado}{out}")
+
+    async def test_only_the_link_asked_for_is_removed(self) -> None:
+        """Una con la clave partida no pasa por otra, y dos ocultas no se quitan a la vez."""
+        self.guardado = [
+            {"id": "r1", "url": "https://ana:pa/ss@git.local/x/y/tree/@github.com/x/y"},
+            {"id": "r2", "url": PARTIDA},
+            {"id": "r3", "url": "https://github.com/x/y"},
+        ]
+        await server.unlink_repo(self.ctx, "ini", "t1", "https://github.com/x/y")
+        for url in ("https://…", PARTIDA):
+            with self.assertRaises(FoundryError):
+                await server.unlink_repo(self.ctx, "ini", "t1", url)
+            with self.assertRaises(FoundryError):
+                await server.remove_space_repo(self.ctx, "a1", url)
+        rutas = [e.split()[0] for e in self.enviado]
+        borrados = [r.rpartition("/")[2] for r in rutas if "repo-links/" in r or "repos/" in r]
+        self.assertEqual(borrados, ["r3"])
 
     async def test_an_old_one_is_not_shown_to_the_agent(self) -> None:
         self.guardado = [
@@ -174,11 +202,11 @@ class CredentialsInRepoLinksTests(IsolatedAsyncioTestCase):
             await server.link_repo(self.ctx, "ini", "t1", URL),
             await server.unlink_repo(self.ctx, "ini", "t1", URL),
             await server.list_space_repos(self.ctx, "a1"),
-            await server.add_space_repos(self.ctx, "a1", [URL, "git@github.com:x/y.git"]),
-            await server.remove_space_repo(self.ctx, "a1", "https://github.com/x/y"),
+            await server.add_space_repos(self.ctx, "a1", [URL]),
+            await server.remove_space_repo(self.ctx, "a1", "r2"),
         ]
         self.assertNotIn("inventada", str(salidas))
-        self.assertEqual(len(salidas[4]["already"]), 2)  # type: ignore[call-overload]
+        self.assertEqual(salidas[4]["already"], [URL])  # type: ignore[call-overload]
         # De un comentario se limpian sus datos; el texto lo escribió alguien y se lee tal cual.
         self.guardado = [
             {"content": CON_CLAVE, "meta": {"repo_url": CON_CLAVE}},
@@ -189,7 +217,7 @@ class CredentialsInRepoLinksTests(IsolatedAsyncioTestCase):
         self.assertIsNone(sin_datos["meta"])
         self.guardado = [{"field": "repo_link", "from_value": None, "to_value": f"commit:{PARTIDA}"}]
         [entrada] = await server.get_task_history(self.ctx, "ini", "t1")
-        self.assertEqual((entrada["from_value"], entrada["to_value"]), (None, "commit:https://github.com/x/y"))
+        self.assertEqual((entrada["from_value"], entrada["to_value"]), (None, "commit:https://…"))
 
 
 if __name__ == "__main__":
