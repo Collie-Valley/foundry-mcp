@@ -51,6 +51,11 @@ def set_agent_identity(source: str | None, model: str | None) -> None:
     _agent_model.set(model)
 
 
+def is_access_token(token: str | None) -> bool:
+    """¿Es un token de acceso de Tu cuenta (`fdy_…`, FV-10) y no el JWT de una sesión?"""
+    return token is not None and token.startswith("fdy_")
+
+
 class FoundryClient:
     """Envuelve la API v1 de Foundry. El token lo provee `reauth` (inyectado por el servidor)."""
 
@@ -91,6 +96,12 @@ class FoundryClient:
             self.token = await self.reauth()  # reautentica (interactivo si hace falta) y reintenta
             headers["Authorization"] = f"Bearer {self.token}"
             r = await self._send(method, path, headers, **kw)
+        if r.status_code == 403 and path.startswith("/console") and is_access_token(self.token):
+            raise FoundryError(
+                "Las Novedades no se llevan con un token de acceso: la Consola solo admite tu sesión. "
+                "Quita `FOUNDRY_TOKEN`, si lo usas, y entra con tu correo y tu contraseña (`login`).",
+                status=403,
+            )
         if r.status_code >= 400:
             raise FoundryError(_error_message(r), status=r.status_code)
         return r
