@@ -199,7 +199,7 @@ class ToolAnnotationsTests(IsolatedAsyncioTestCase):
             with self.subTest(tool=t.name):
                 if t.name.startswith(("list_", "get_", "read_", "search_")) or t.name == "whoami":
                     self.assertIs(t.annotations.read_only_hint, True)
-                elif t.name.startswith(("delete_", "unlink_")):
+                elif t.name.startswith(("delete_", "unlink_", "remove_")):
                     self.assertIs(t.annotations.destructive_hint, True)
                 else:
                     # Crear o actualizar NO destruye: decirlo es lo que evita que el cliente lo
