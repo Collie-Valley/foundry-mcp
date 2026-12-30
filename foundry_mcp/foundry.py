@@ -8,6 +8,8 @@ La cuenta usada debe ser miembro (colaborador/dueño) de los espacios que quiera
 
 from __future__ import annotations
 
+import base64
+import json
 import re
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
@@ -16,6 +18,8 @@ from urllib.parse import unquote
 
 import httpx
 from mcp.server.mcpserver.exceptions import ToolError
+
+from foundry_mcp.repo_urls import datos_sin_clave, sin_clave
 
 
 class FoundryError(ToolError):
@@ -56,6 +60,28 @@ def is_access_token(token: str | None) -> bool:
     return token is not None and token.startswith("fdy_")
 
 
+def account_of(token: str | None) -> str | None:
+    """De quién es una sesión, según su JWT (sin verificarlo: eso lo hace Foundry). None si no lo dice,
+    como un token de acceso."""
+    try:
+        body = (token or "").split(".")[1]
+        sub = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))).get("sub")
+    except (IndexError, ValueError, AttributeError):
+        return None
+    return str(sub) if sub else None
+
+
+def _bearer(token: str) -> dict[str, str]:
+    """La cabecera de la sesión. Un token con un salto de línea, un espacio o una letra rara en medio
+    está mal copiado: se dice aquí, sin enseñarlo, porque httpx lo escribiría entero en su error."""
+    if not re.fullmatch(r"[!-~]+", token):
+        raise FoundryError(
+            "El token está mal copiado: lleva un espacio, un salto de línea o una letra que no va. "
+            "Cópialo otra vez, entero, en `login` o en `FOUNDRY_TOKEN`."
+        )
+    return {"Authorization": f"Bearer {token}"}
+
+
 class FoundryClient:
     """Envuelve la API v1 de Foundry. El token lo provee `reauth` (inyectado por el servidor)."""
 
@@ -76,15 +102,41 @@ class FoundryClient:
         token: str = r.json()["access_token"]
         return token
 
-    async def _ensure_token(self) -> None:
+    async def whose_token(self, token: str) -> dict[str, Any]:
+        """La cuenta de este token, si Foundry lo acepta. Lo pregunta sin tocar la sesión que haya ni
+        reautenticar: así un token muerto no se guarda, ni queda tapado por otra sesión recordada."""
+        r = await self._send("GET", "/me", _bearer(token))
+        if r.status_code == 401:
+            raise FoundryError(
+                "Foundry no acepta ese token: se revocó, caducó o está mal copiado. No se ha guardado, y "
+                "si ya había una sesión abierta, sigue siendo la misma.",
+                status=401,
+            )
+        if r.status_code >= 400:
+            message = _error_message(r, access_token=is_access_token(token))
+            raise FoundryError(message, status=r.status_code)
+        try:
+            me = r.json()
+        except ValueError:
+            me = None
+        if r.status_code != 200 or not isinstance(me, dict) or not me.get("id"):
+            # Una redirección o una página de un intermediario: nadie ha dicho que el token valga.
+            raise FoundryError(
+                f"Foundry ({self._base}) no contestó como se esperaba y no se pudo comprobar la sesión. No "
+                "se ha guardado nada."
+            )
+        return me
+
+    async def _ensure_token(self) -> str:
         if self.token is None:
             if self.reauth is None:
                 raise FoundryError("No hay sesión. Usa la herramienta `login` para iniciar sesión.")
             self.token = await self.reauth()
+        return self.token
 
     async def _req(self, method: str, path: str, **kw: Any) -> httpx.Response:
-        await self._ensure_token()
-        headers = {"Authorization": f"Bearer {self.token}"}
+        used = await self._ensure_token()
+        headers = _bearer(used)
         source = _agent_source.get()
         model = _agent_model.get()
         if source:
@@ -93,17 +145,28 @@ class FoundryClient:
             headers["X-Foundry-Agent-Model"] = model
         r = await self._send(method, path, headers, **kw)
         if r.status_code == 401 and self.reauth is not None:  # token expirado/ inválido
-            self.token = await self.reauth()  # reautentica (interactivo si hace falta) y reintenta
-            headers["Authorization"] = f"Bearer {self.token}"
+            # El rechazado es `used`. Si otra llamada cambió la sesión mientras esta esperaba, reautenticar
+            # pisaría la que alguien acaba de abrir (FV-21). Con la nueva solo se repite si es la misma
+            # persona: la de otra cuenta, o la de quien antes usaba un token, puede poder más.
+            if self.token is None or self.token == used:
+                self.token = await self.reauth()  # interactivo si hace falta
+            elif account_of(used) is None or account_of(used) != account_of(self.token):
+                raise FoundryError(
+                    "Foundry rechazó la sesión con la que se pidió esto, y mientras tanto se abrió otra. "
+                    "No se ha hecho: si sigue haciendo falta, pídelo otra vez."
+                )
+            used = self.token
+            headers |= _bearer(used)
             r = await self._send(method, path, headers, **kw)
-        if r.status_code == 403 and path.startswith("/console") and is_access_token(self.token):
+        if r.status_code == 403 and path.startswith("/console") and is_access_token(used):
             raise FoundryError(
                 "Las Novedades no se llevan con un token de acceso: la Consola solo admite tu sesión. "
                 "Quita `FOUNDRY_TOKEN`, si lo usas, y entra con tu correo y tu contraseña (`login`).",
                 status=403,
             )
         if r.status_code >= 400:
-            raise FoundryError(_error_message(r), status=r.status_code)
+            message = _error_message(r, access_token=is_access_token(used))
+            raise FoundryError(message, status=r.status_code)
         return r
 
     async def _send(self, method: str, path: str, headers: dict[str, str], **kw: Any) -> httpx.Response:
@@ -114,8 +177,15 @@ class FoundryClient:
             return await self._c.request(method, f"{self._base}{path}", headers=headers, **kw)
         except httpx.TimeoutException as e:
             raise FoundryError(f"Foundry no respondió a tiempo ({self._base}): {e!r}.") from e
+        except httpx.LocalProtocolError:
+            pass  # su texto cita la cabecera que no vale, y podría ser el token: se cuenta fuera de aquí
         except httpx.HTTPError as e:
             raise FoundryError(f"No se pudo hablar con Foundry ({self._base}): {e!r}.") from e
+        # Fuera del `except`, para que la excepción de httpx tampoco viaje en `__context__`.
+        raise FoundryError(
+            f"No se pudo preparar la petición a Foundry ({self._base}): lleva un dato que no puede viajar "
+            "en una cabecera."
+        )
 
     async def _json(self, method: str, path: str, **kw: Any) -> Any:
         r = await self._req(method, path, **kw)
@@ -131,6 +201,10 @@ class FoundryClient:
 
     async def _list(self, method: str, path: str, **kw: Any) -> list[dict[str, Any]]:
         return cast(list[dict[str, Any]], await self._json(method, path, **kw))
+
+    async def _list_clean(self, method: str, path: str, **kw: Any) -> list[dict[str, Any]]:
+        """`_list`, sin la clave que lleve una dirección guardada antes de FV-20."""
+        return cast(list[dict[str, Any]], datos_sin_clave(await self._list(method, path, **kw)))
 
     # ── cuenta / espacios / miembros ─────────────────────────────────────────
     async def me(self) -> dict[str, Any]:
@@ -154,13 +228,13 @@ class FoundryClient:
         return await self._obj("PUT", f"/spaces/{space_id}/agent-profile", json=changes)
 
     async def list_space_repos(self, space_id: str) -> list[dict[str, Any]]:
-        return await self._list("GET", f"/spaces/{space_id}/repos")
+        return await self._list_clean("GET", f"/spaces/{space_id}/repos")
 
     async def register_space_repo(self, space_id: str, url: str) -> list[dict[str, Any]]:
-        return await self._list("POST", f"/spaces/{space_id}/repos", json={"url": url})
+        return await self._list_clean("POST", f"/spaces/{space_id}/repos", json={"url": sin_clave(url)})
 
     async def unregister_space_repo(self, space_id: str, repo_id: str) -> list[dict[str, Any]]:
-        return await self._list("DELETE", f"/spaces/{space_id}/repos/{repo_id}")
+        return await self._list_clean("DELETE", f"/spaces/{space_id}/repos/{repo_id}")
 
     async def list_members(self, space_id: str) -> list[dict[str, Any]]:
         return await self._list("GET", f"/spaces/{space_id}/members")
@@ -345,14 +419,14 @@ class FoundryClient:
     async def link_repo(
         self, initiative_id: str, task_id: str, url: str, kind: str, title: str
     ) -> list[dict[str, Any]]:
-        return await self._list(
+        return await self._list_clean(
             "POST",
             f"/initiatives/{initiative_id}/tasks/{task_id}/repo-links",
-            json={"url": url, "kind": kind, "title": title},
+            json=datos_sin_clave({"url": url, "kind": kind, "title": title}),
         )
 
     async def list_repo_links(self, initiative_id: str, task_id: str) -> list[dict[str, Any]]:
-        return await self._list(
+        return await self._list_clean(
             "GET", f"/initiatives/{initiative_id}/tasks/{task_id}/repo-links"
         )
 
@@ -360,15 +434,19 @@ class FoundryClient:
         self, initiative_id: str, task_id: str, link_id: str
     ) -> list[dict[str, Any]]:
         """DELETE de un vínculo de repo por su id; devuelve los restantes de la tarjeta."""
-        return await self._list(
+        return await self._list_clean(
             "DELETE", f"/initiatives/{initiative_id}/tasks/{task_id}/repo-links/{link_id}"
         )
 
     # ── historial estructurado (ADR-0014, E4/E6) ─────────────────────────────
     async def get_task_history(self, initiative_id: str, task_id: str) -> list[dict[str, Any]]:
-        return await self._list(
-            "GET", f"/initiatives/{initiative_id}/tasks/{task_id}/history"
-        )
+        entries = await self._list("GET", f"/initiatives/{initiative_id}/tasks/{task_id}/history")
+        for e in entries:
+            if e.get("field") == "repo_link":  # `<tipo>:<url>`
+                for lado in ("from_value", "to_value"):
+                    tipo, sep, url = str(e.get(lado) or "").partition(":")
+                    e[lado] = f"{tipo}{sep}{sin_clave(url)}" or None
+        return entries
 
     # ── sprints (ADR-0014, E5/E6) ────────────────────────────────────────────
     async def list_sprints(self, initiative_id: str) -> list[dict[str, Any]]:
@@ -407,9 +485,8 @@ class FoundryClient:
     async def list_task_comments(
         self, initiative_id: str, task_id: str
     ) -> list[dict[str, Any]]:
-        return await self._list(
-            "GET", f"/initiatives/{initiative_id}/tasks/{task_id}/comments"
-        )
+        comments = await self._list("GET", f"/initiatives/{initiative_id}/tasks/{task_id}/comments")
+        return [{**c, "meta": datos_sin_clave(c.get("meta"))} for c in comments]
 
     async def add_task_comment(
         self,
@@ -435,7 +512,7 @@ class FoundryClient:
             "entry_kind": entry_kind,
         }
         if meta is not None:
-            payload["meta"] = meta
+            payload["meta"] = datos_sin_clave(meta)
         if as_agent and agent_source is not None:
             payload["agent_source"] = agent_source
         if as_agent and agent_model is not None:
@@ -851,8 +928,9 @@ def _board_body(
     return body
 
 
-def _error_message(r: httpx.Response) -> str:
-    """Construye un mensaje de error accionable a partir de la respuesta (usa `detail` si viene)."""
+def _error_message(r: httpx.Response, *, access_token: bool = False) -> str:
+    """Construye un mensaje de error accionable a partir de la respuesta (usa `detail` si viene).
+    `access_token`: la petición iba con un token de acceso, que no abre todo (FV-10)."""
     detail: Any = None
     try:
         body = r.json()
@@ -876,6 +954,9 @@ def _error_message(r: httpx.Response) -> str:
         404: "no encontrado (¿id correcto? ¿la cuenta ve ese tablero/espacio?)",
         422: "cuerpo inválido",
     }.get(r.status_code, "")
+    # El motivo llega en el idioma de la cuenta, y en los tres dice «token»; el del rol, nunca.
+    if r.status_code == 403 and access_token and "token" in str(detail).lower():
+        hint = "eso lo hace una persona en la web de Foundry, o tras entrar con su correo (`login`)"
     tail = f" — {hint}" if hint else ""
     return f"Foundry API {r.status_code}: {detail}{tail}"
 

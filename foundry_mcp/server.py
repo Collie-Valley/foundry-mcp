@@ -37,7 +37,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from foundry_mcp import __version__
 from foundry_mcp.config import load_config
-from foundry_mcp.foundry import FoundryClient, FoundryError, is_access_token, set_agent_identity
+from foundry_mcp.foundry import (
+    FoundryClient,
+    FoundryError,
+    account_of,
+    is_access_token,
+    set_agent_identity,
+)
+from foundry_mcp.repo_urls import OCULTA, clave_cortada, sin_clave
 
 # El contexto de cada llamada, con los parámetros que pide mypy estricto: un lifespan que no usamos
 # y el tipo de petición, que depende del transporte. El SDK lo inyecta reconociendo esta anotación,
@@ -328,17 +335,40 @@ _TOKEN_DEL_ENTORNO_MUERTO = (
 )
 
 
-async def _token_desde(form: LoginForm) -> str:
-    """Del formulario de login a un token: el pegado tal cual, o el que da email + contraseña."""
+_TOKEN_DE_ACCESO_MUERTO = (
+    "Foundry ya no acepta el token de acceso con el que entraste: se revocó o caducó. "
+)
+
+# El token de acceso pegado en el diálogo sin «recordar»: vale para esta ventana y nada más.
+_token_suelto: str | None = None
+
+
+async def _entrar(form: LoginForm) -> tuple[str, dict[str, Any]]:
+    """Del formulario de login a un token y su cuenta: el pegado, o el que da email + contraseña. Se
+    recuerda después de comprobarlo, para no pisar uno bueno con uno que no vale (FV-21)."""
+    global _token_suelto
+    client = _get_client()
     if form.token.strip():
         token = form.token.strip()
     elif form.email.strip() and form.password:
-        token = await _get_client().obtain_token(form.email.strip(), form.password)
+        token = await client.obtain_token(form.email.strip(), form.password)
     else:
         raise FoundryError("Faltan datos: email + contraseña, o un token.")
+    me = await client.whose_token(token)
     if form.remember:
         _keyring_set(token)
-    return token
+    _token_suelto = token if is_access_token(token) and not form.remember else None
+    return token, me
+
+
+def _cambia_de_cuenta(usada: str | None, nueva: str) -> bool:
+    """¿Seguir con `nueva` sería cambiar de cuenta sin decirlo? Lo es si se sabe que son personas
+    distintas, y también si lo que falla es un token pegado solo para esta ventana: la otra sesión puede
+    más que él (acepta lo que propone la IA). Cambiar lo decide la persona (FV-21)."""
+    if usada is not None and usada == _token_suelto:
+        return True
+    de, a = account_of(usada), account_of(nueva)
+    return de is not None and a is not None and de != a
 
 
 async def _reauth(ctx: Ctx) -> str:
@@ -349,33 +379,39 @@ async def _reauth(ctx: Ctx) -> str:
     if cfg.env_token:
         if client.token == cfg.env_token:  # es el que Foundry acaba de rechazar
             raise FoundryError(_TOKEN_DEL_ENTORNO_MUERTO)
-        return cfg.env_token
-    if cfg.env_email and cfg.env_password:
-        return await client.obtain_token(cfg.env_email, cfg.env_password)
+        if not _cambia_de_cuenta(client.token, cfg.env_token):
+            return cfg.env_token
+    elif cfg.env_email and cfg.env_password:
+        renovada = await client.obtain_token(cfg.env_email, cfg.env_password)
+        if not _cambia_de_cuenta(client.token, renovada):
+            return renovada
     # El gestor de credenciales ANTES del diálogo (FNV-134): con varias sesiones abiertas, la
     # primera que renueva guarda el token nuevo y las demás lo reutilizan de aquí — sin volver a
     # pedir la contraseña N veces. Solo sirve si es distinto del que acaba de fallar y sigue vivo.
     stored = _keyring_get()
     if stored and stored != client.token and _token_alive(stored):
-        return stored
+        if not _cambia_de_cuenta(client.token, stored):
+            return stored
+    motivo = _TOKEN_DE_ACCESO_MUERTO if is_access_token(client.token) else ""
     # En 2026-07-28 no se puede abrir el diálogo a mitad de una herramienta cualquiera: el que sabe
     # preguntar por el canal nuevo es `login`, que lo hace antes de su cuerpo (FNV-310).
     if _sin_canal_de_vuelta(ctx):
         raise FoundryError(
-            "No hay sesión con Foundry, o ha caducado. Llama a la herramienta `login` (abre el "
-            "diálogo para entrar) y repite lo que ibas a hacer."
+            (motivo or "No hay sesión con Foundry, o ha caducado. ")
+            + "Llama a la herramienta `login` (abre el diálogo para entrar) y repite lo que ibas a hacer."
         )
     # Interactivo: el cliente muestra el diálogo de login.
     try:
         result = await ctx.elicit(
-            message=f"Inicia sesión en Foundry ({cfg.api_base}): {_COMO_ENTRAR}",
+            message=f"{motivo}Inicia sesión en Foundry ({cfg.api_base}): {_COMO_ENTRAR}",
             schema=LoginForm,
         )
     except Exception as e:  # cliente MCP sin soporte de elicitation
-        raise FoundryError(_SIN_DIALOGO) from e
+        raise FoundryError(motivo + _SIN_DIALOGO) from e
     if result.action != "accept" or result.data is None:
-        raise FoundryError(_LOGIN_CANCELADO)
-    return await _token_desde(result.data)
+        raise FoundryError(motivo + _LOGIN_CANCELADO)
+    token, _ = await _entrar(result.data)
+    return token
 
 
 def _prepare(ctx: Ctx, agent_model: str = "") -> FoundryClient:
@@ -769,16 +805,16 @@ async def login(
     if credenciales.action != "accept" or data is None:
         raise FoundryError(_LOGIN_CANCELADO)
     client = _prepare(ctx)
-    client.token = await _token_desde(data)
-    me = await client.me()
+    client.token, me = await _entrar(data)
     return f"Sesión iniciada como {me.get('display_name')} <{me.get('email')}>."
 
 
 @mcp.tool(annotations=ACTUALIZA)
 async def logout() -> str:
     """Cierra la sesión: olvida el token (de la memoria y del gestor de credenciales del SO)."""
+    global _token_suelto
     _keyring_clear()
-    _get_client().token = None
+    _get_client().token = _token_suelto = None
     return "Sesión cerrada: token olvidado."
 
 
@@ -1147,10 +1183,21 @@ async def edit_space_ai_profile(
 _REMOTE = re.compile(r"^(?:(?:https?|ssh|git)://(?:[^@/]+@)?([^/:]+)(?::\d+)?/|git@([^:/]+):)(.+)$", re.I)
 
 
+def _url_de_repo(url: str) -> str:
+    """La dirección que se manda y con la que se compara: sin usuario ni clave (FV-21)."""
+    limpia = sin_clave(url).strip()
+    if clave_cortada(url) or limpia.endswith(OCULTA):
+        raise FoundryError(
+            "Esa dirección parece llevar una clave y no se sabe dónde acaba. Pásala sin usuario ni clave. "
+            "Si ya estaba guardada y sale como «https://…», quítala desde la web."
+        )
+    return limpia
+
+
 def _repo_identity(url: str) -> str | None:
     """`host/ruta` de un remoto, para saber si dos direcciones son el mismo repositorio: la web y la
     de Git, con o sin `.git`, barra final o mayúsculas. None si no es un remoto (una carpeta)."""
-    m = _REMOTE.match(url.strip())
+    m = _REMOTE.match(sin_clave(url).strip())
     if m is None:
         return None
     path = m.group(3).split("?")[0].split("#")[0].strip("/").lower().removesuffix(".git")
@@ -1178,7 +1225,12 @@ async def add_space_repos(
     already: list[str] = []
     pending: list[str] = []
     errors: list[dict[str, str]] = []
-    for url in (u.strip() for u in urls):
+    for raw in urls:
+        try:
+            url = _url_de_repo(raw)
+        except FoundryError as e:
+            errors.append({"url": sin_clave(raw), "error": str(e)})
+            continue
         identity = _repo_identity(url)
         if identity is None:
             pending.append(url)
@@ -1202,6 +1254,7 @@ async def remove_space_repo(
     """Quita un repositorio del catálogo del Área (por su url o id). Los enlaces que ya tengan las
     tarjetas a sus commits y PR se conservan. Devuelve `removed` y los `repos` que quedan."""
     client = _prepare(ctx, agent_model)
+    url = _url_de_repo(url)
     identity = _repo_identity(url)
     repos = await client.list_space_repos(space_id)
     found = [r for r in repos if str(r["id"]) == url or str(r["url"]) == url] or [
@@ -1212,7 +1265,8 @@ async def remove_space_repo(
     if len(found) > 1:
         cuales = "; ".join(f"{r['id']} ({r['url']})" for r in found)
         raise FoundryError(f"Hay {len(found)} registros de ese repositorio; usa el id: {cuales}.")
-    return {"removed": found[0], "repos": await client.unregister_space_repo(space_id, str(found[0]["id"]))}
+    left = await client.unregister_space_repo(space_id, str(found[0]["id"]))
+    return {"removed": found[0], "repos": left}
 
 
 # ── tools: tableros ──────────────────────────────────────────────────────────
@@ -1256,6 +1310,9 @@ async def move_board_to_space(ctx: Ctx, initiative_id: str, space_id: str) -> di
 
 
 # ── ajustes generales de un tablero (FV-15) ──────────────────────────────────
+# Los límites del servidor: el prefijo va por otra ruta, y lo que rechace después se queda a medias.
+BOARD_TITLE_MAX = 120
+SPRINT_CAPACITY_MAX = 999
 DETAIL_VIEWS = ("centro", "lado", "pagina")
 BOARD_TEMPLATES = ("kanban", "scrum")
 CARD_FIELDS = (
@@ -1346,6 +1403,8 @@ async def edit_board_settings(
     # El prefijo va por otra ruta: se comprueba aquí lo demás para no guardar solo la mitad.
     if title is not None and not title.strip():
         raise FoundryError("El tablero necesita un nombre.")
+    if title is not None and len(" ".join(title.split())) > BOARD_TITLE_MAX:
+        raise FoundryError(f"El nombre del tablero admite hasta {BOARD_TITLE_MAX} caracteres.")
     if template is not None:
         changes["template"] = _validate(template, BOARD_TEMPLATES, "template")
     if detail_view is not None:
@@ -1354,6 +1413,8 @@ async def edit_board_settings(
         changes["card_fields"] = [_validate(f, CARD_FIELDS, "card_fields") for f in card_fields]
     if sprint_weeks is not None and not 1 <= sprint_weeks <= 4:
         raise FoundryError("`sprint_weeks` va de 1 a 4.")
+    if sprint_capacity is not None and not 0 <= sprint_capacity <= SPRINT_CAPACITY_MAX:
+        raise FoundryError(f"`sprint_capacity` va de 1 a {SPRINT_CAPACITY_MAX} puntos (0 quita el tope).")
     if sprint_capacity == 0:
         changes["sprint_capacity"] = None
     client = _prepare(ctx, agent_model)
@@ -1784,6 +1845,7 @@ async def _ensure_repo_link(
     avance que la cuenta citan el mismo commit. Ese 400 se llevaba por delante el avance entero, que
     era lo que importaba guardar (salió cerrando FNV-317).
     """
+    repo_url = _url_de_repo(repo_url)
     links = await client.list_repo_links(initiative_id, task_id)
     if any(lk.get("url") == repo_url for lk in links):
         return links
@@ -1798,7 +1860,7 @@ async def _repo_meta(
     if not repo_url:
         return {}
     await _ensure_repo_link(client, initiative_id, task_id, repo_url, kind)
-    return {"repo_url": repo_url}
+    return {"repo_url": _url_de_repo(repo_url)}
 
 
 @mcp.tool(annotations=CREA)
@@ -1932,6 +1994,7 @@ async def record_decision(
     repo_link_id: str | None = None
     if repo_url:
         # Reusa el vínculo de repo (ADR-0016): lo crea si no estaba y toma su id.
+        repo_url = _url_de_repo(repo_url)
         links = await _ensure_repo_link(client, initiative_id, task_id, repo_url)
         repo_link_id = next(
             (lk["id"] for lk in links if lk.get("url") == repo_url),
@@ -2397,6 +2460,7 @@ async def unlink_repo(
     """
     client = _prepare(ctx, agent_model)
     links = await client.list_repo_links(initiative_id, task_id)
+    url = _url_de_repo(url)
     matches = [lk for lk in links if str(lk["url"]) == url]
     if not matches:
         raise FoundryError(f"La tarjeta {task_id} no tiene ningún repo vinculado con esa URL.")
