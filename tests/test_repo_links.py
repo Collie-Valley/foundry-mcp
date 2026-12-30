@@ -127,9 +127,12 @@ class RepoUrlTests(TestCase):
             ("[CI](https://ci.pe)[@ana](https://pe/ana)", "[CI](https://ci.pe)[@ana](https://pe/ana)"),
             ("[https://a.pe](https://ana:clave@a.pe)", "[https://a.pe](https://a.pe)"),
             ("https://a.pe,https://ana:clave@a.pe/2", "https://a.pe,https://a.pe/2"),
+            ("https://a.pe,MAL,ana@pe;http://a.pe:80|ana@pe", "https://a.pe,MAL,ana@pe;http://a.pe:80|ana@pe"),
             ("a" * 50_000, "a" * 50_000),  # y sin tardar
         ):
             self.assertEqual(datos_sin_clave({"curl": [escrito]}), {"curl": [limpio]})
+        for campo in ("url", "REPO_URL", "repoUrl"):  # aquí el valor entero es la dirección
+            self.assertEqual(datos_sin_clave({campo: "https://Ana Luz:cl@a.pe"}), {campo: "https://a.pe"})
 
 
 class CredentialsInRepoLinksTests(IsolatedAsyncioTestCase):
@@ -179,7 +182,8 @@ class CredentialsInRepoLinksTests(IsolatedAsyncioTestCase):
 
     async def test_only_the_link_asked_for_is_removed(self) -> None:
         """Una con la clave partida no pasa por otra, y dos ocultas no se quitan a la vez."""
-        for url in ("https://…", PARTIDA):
+        ocultas = ("https://…", "https://git@…", PARTIDA)
+        for url in ocultas:
             with self.assertRaises(FoundryError):
                 await server.link_repo(self.ctx, "ini", "t1", url)
         self.guardado = [
@@ -188,7 +192,7 @@ class CredentialsInRepoLinksTests(IsolatedAsyncioTestCase):
             {"id": "r3", "url": "https://github.com/x/y"},
         ]
         await server.unlink_repo(self.ctx, "ini", "t1", "https://github.com/x/y")
-        for url in ("https://…", PARTIDA):
+        for url in ocultas:
             with self.assertRaises(FoundryError):
                 await server.unlink_repo(self.ctx, "ini", "t1", url)
             with self.assertRaises(FoundryError):

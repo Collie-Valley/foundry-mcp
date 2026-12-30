@@ -13,11 +13,14 @@ from typing import Any
 _URL = re.compile(r"([a-z][a-z0-9+.-]*)://(.*)", re.I | re.S)
 _SERVIDOR = re.compile(r"([^/?#]*)(.*)", re.S)
 _HOST_Y_PUERTO = re.compile(r"(?:\[[^\]]*\]|[^:\[\]]*)(?::([0-9]{1,5}))?")
-# Dentro de un texto acaba en el primer espacio, donde empieza otra o, si es un enlace de Markdown, en
-# su paréntesis.
+# Dentro de un texto acaba en el primer espacio, donde empieza otra, en su paréntesis si es un enlace de
+# Markdown, o en una coma si hasta ahí ya hay un servidor («https://ci.pe,ok,ana@casa.pe»).
 _INICIO = r"[a-z][a-z0-9+.-]{0,20}://"
 _EN_UN_TEXTO = re.compile(
-    rf"(?<=\(){_INICIO}(?:(?!{_INICIO})[^\s)])+|{_INICIO}(?:(?!{_INICIO})\S)+", re.I
+    rf"{_INICIO}[^\s/?#@:,;|]+(?::[0-9]{{1,5}})?(?=[,;|])"
+    rf"|(?<=\(){_INICIO}(?:(?!{_INICIO})[^\s)])+"
+    rf"|{_INICIO}(?:(?!{_INICIO})\S)+",
+    re.I,
 )
 OCULTA = "://…"
 
@@ -60,6 +63,11 @@ def sin_clave(url: str) -> str:
     return f"{esquema}://{f'{nombre}@' if nombre else ''}{host}{resto}"
 
 
+def _campo_de_url(nombre: str) -> bool:
+    """`url`, `repo_url`, `REPO_URL` o `repoUrl`; no `curl`."""
+    return nombre.lower() == "url" or nombre.lower().endswith("_url") or nombre.endswith("Url")
+
+
 def datos_sin_clave(value: Any, *, es_url: bool = False) -> Any:
     """Lo mismo con cada dirección que haya dentro de un JSON. En un campo `url` o `*_url`, el valor
     entero es la dirección; en un texto, como un paso del checklist («[x] https://…»), cada una acaba
@@ -69,10 +77,7 @@ def datos_sin_clave(value: Any, *, es_url: bool = False) -> Any:
             value = sin_clave(value)
         return _EN_UN_TEXTO.sub(lambda m: sin_clave(m.group()), value)
     if isinstance(value, dict):
-        return {
-            k: datos_sin_clave(v, es_url=str(k) == "url" or str(k).endswith("_url"))
-            for k, v in value.items()
-        }
+        return {k: datos_sin_clave(v, es_url=_campo_de_url(str(k))) for k, v in value.items()}
     if isinstance(value, list):
         return [datos_sin_clave(v, es_url=es_url) for v in value]
     return value

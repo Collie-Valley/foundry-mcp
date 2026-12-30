@@ -1185,12 +1185,13 @@ _REMOTE = re.compile(r"^(?:(?:https?|ssh|git)://(?:[^@/]+@)?([^/:]+)(?::\d+)?/|g
 
 def _url_de_repo(url: str) -> str:
     """La dirección que se manda y con la que se compara: sin usuario ni clave (FV-21)."""
-    if clave_cortada(url) or url.strip().endswith(OCULTA):
+    limpia = sin_clave(url).strip()
+    if clave_cortada(url) or limpia.endswith(OCULTA):
         raise FoundryError(
             "Esa dirección parece llevar una clave y no se sabe dónde acaba. Pásala sin usuario ni clave. "
             "Si ya estaba guardada y sale como «https://…», quítala desde la web."
         )
-    return sin_clave(url).strip()
+    return limpia
 
 
 def _repo_identity(url: str) -> str | None:
