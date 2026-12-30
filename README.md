@@ -195,7 +195,7 @@ token.
 - La **contraseña no se guarda en ningún sitio**: solo sirve para obtener el token.
 - El **token** vive en memoria durante la sesión. Si marcas **«recordar»**, se guarda en el
   gestor de credenciales del sistema (Windows Credential Manager, macOS Keychain o Secret Service),
-  nunca en un fichero.
+  nunca en un fichero. Antes de guardarlo se comprueba que Foundry lo acepta.
 - El token de la sesión dura **24 horas** y no se renueva solo. Al caducar, el MCP mira primero el gestor de
   credenciales: si otra ventana ya renovó la sesión, la reutiliza sin preguntar. Con varias
   ventanas abiertas, solo la primera pide entrar. Si lo que dejó de valer es un token de acceso

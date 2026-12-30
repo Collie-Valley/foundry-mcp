@@ -87,9 +87,9 @@ class FoundryClient:
         token: str = r.json()["access_token"]
         return token
 
-    async def check_token(self, token: str) -> None:
-        """¿Acepta Foundry este token? Lo pregunta sin tocar la sesión que haya ni reautenticar: así un
-        token muerto no se guarda, ni queda tapado por otra sesión recordada."""
+    async def whose_token(self, token: str) -> dict[str, Any]:
+        """La cuenta de este token, si Foundry lo acepta. Lo pregunta sin tocar la sesión que haya ni
+        reautenticar: así un token muerto no se guarda, ni queda tapado por otra sesión recordada."""
         r = await self._send("GET", "/me", _bearer(token))
         if r.status_code == 401:
             raise FoundryError(
@@ -98,7 +98,19 @@ class FoundryClient:
                 status=401,
             )
         if r.status_code >= 400:
-            raise FoundryError(_error_message(r), status=r.status_code)
+            message = _error_message(r, access_token=is_access_token(token))
+            raise FoundryError(message, status=r.status_code)
+        try:
+            me = r.json()
+        except ValueError:
+            me = None
+        if r.status_code != 200 or not isinstance(me, dict) or not me.get("id"):
+            # Una redirección o una página de un intermediario: nadie ha dicho que el token valga.
+            raise FoundryError(
+                f"Foundry ({self._base}) no contestó como se esperaba y no se pudo comprobar la sesión. No "
+                "se ha guardado nada."
+            )
+        return me
 
     async def _ensure_token(self) -> str:
         if self.token is None:
@@ -108,7 +120,8 @@ class FoundryClient:
         return self.token
 
     async def _req(self, method: str, path: str, **kw: Any) -> httpx.Response:
-        headers = _bearer(await self._ensure_token())
+        used = await self._ensure_token()
+        headers = _bearer(used)
         source = _agent_source.get()
         model = _agent_model.get()
         if source:
@@ -117,17 +130,21 @@ class FoundryClient:
             headers["X-Foundry-Agent-Model"] = model
         r = await self._send(method, path, headers, **kw)
         if r.status_code == 401 and self.reauth is not None:  # token expirado/ inválido
-            self.token = await self.reauth()  # reautentica (interactivo si hace falta) y reintenta
-            headers |= _bearer(self.token)
+            # Si otra llamada ya cambió la sesión mientras esta esperaba, vale la nueva: el rechazado es
+            # `used`, y reautenticar por él cambiaría la que alguien acaba de abrir (FV-21).
+            if self.token is None or self.token == used:
+                self.token = await self.reauth()  # interactivo si hace falta
+            used = self.token
+            headers |= _bearer(used)
             r = await self._send(method, path, headers, **kw)
-        if r.status_code == 403 and path.startswith("/console") and is_access_token(self.token):
+        if r.status_code == 403 and path.startswith("/console") and is_access_token(used):
             raise FoundryError(
                 "Las Novedades no se llevan con un token de acceso: la Consola solo admite tu sesión. "
                 "Quita `FOUNDRY_TOKEN`, si lo usas, y entra con tu correo y tu contraseña (`login`).",
                 status=403,
             )
         if r.status_code >= 400:
-            message = _error_message(r, access_token=is_access_token(self.token))
+            message = _error_message(r, access_token=is_access_token(used))
             raise FoundryError(message, status=r.status_code)
         return r
 
@@ -139,13 +156,15 @@ class FoundryClient:
             return await self._c.request(method, f"{self._base}{path}", headers=headers, **kw)
         except httpx.TimeoutException as e:
             raise FoundryError(f"Foundry no respondió a tiempo ({self._base}): {e!r}.") from e
-        except httpx.LocalProtocolError:  # su texto cita la cabecera que no vale: podría ser el token
-            raise FoundryError(
-                f"No se pudo preparar la petición a Foundry ({self._base}): lleva un dato que no puede "
-                "viajar en una cabecera."
-            ) from None
+        except httpx.LocalProtocolError:
+            pass  # su texto cita la cabecera que no vale, y podría ser el token: se cuenta fuera de aquí
         except httpx.HTTPError as e:
             raise FoundryError(f"No se pudo hablar con Foundry ({self._base}): {e!r}.") from e
+        # Fuera del `except`, para que la excepción de httpx tampoco viaje en `__context__`.
+        raise FoundryError(
+            f"No se pudo preparar la petición a Foundry ({self._base}): lleva un dato que no puede viajar "
+            "en una cabecera."
+        )
 
     async def _json(self, method: str, path: str, **kw: Any) -> Any:
         r = await self._req(method, path, **kw)

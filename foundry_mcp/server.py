@@ -336,22 +336,22 @@ _TOKEN_DE_ACCESO_MUERTO = (
 _token_suelto: str | None = None
 
 
-async def _token_desde(form: LoginForm) -> str:
-    """Del formulario de login a un token: el pegado, si Foundry lo acepta, o el que da email +
-    contraseña. Se recuerda después de comprobarlo, para no pisar uno bueno con uno muerto (FV-21)."""
+async def _entrar(form: LoginForm) -> tuple[str, dict[str, Any]]:
+    """Del formulario de login a un token y su cuenta: el pegado, o el que da email + contraseña. Se
+    recuerda después de comprobarlo, para no pisar uno bueno con uno que no vale (FV-21)."""
     global _token_suelto
     client = _get_client()
     if form.token.strip():
         token = form.token.strip()
-        await client.check_token(token)
     elif form.email.strip() and form.password:
         token = await client.obtain_token(form.email.strip(), form.password)
     else:
         raise FoundryError("Faltan datos: email + contraseña, o un token.")
+    me = await client.whose_token(token)
     if form.remember:
         _keyring_set(token)
     _token_suelto = token if is_access_token(token) and not form.remember else None
-    return token
+    return token, me
 
 
 async def _reauth(ctx: Ctx) -> str:
@@ -392,7 +392,8 @@ async def _reauth(ctx: Ctx) -> str:
         raise FoundryError(motivo + _SIN_DIALOGO) from e
     if result.action != "accept" or result.data is None:
         raise FoundryError(motivo + _LOGIN_CANCELADO)
-    return await _token_desde(result.data)
+    token, _ = await _entrar(result.data)
+    return token
 
 
 def _prepare(ctx: Ctx, agent_model: str = "") -> FoundryClient:
@@ -590,7 +591,7 @@ async def _add_agent_comment(
         task_id,
         content,
         entry_kind=entry_kind,
-        meta=meta,
+        meta=_datos_sin_clave(meta),
         agent_source=_agent_source(ctx),
         agent_model=_resolve_agent_model(agent_model, ctx=ctx),
     )
@@ -786,16 +787,16 @@ async def login(
     if credenciales.action != "accept" or data is None:
         raise FoundryError(_LOGIN_CANCELADO)
     client = _prepare(ctx)
-    client.token = await _token_desde(data)
-    me = await client.me()
+    client.token, me = await _entrar(data)
     return f"Sesión iniciada como {me.get('display_name')} <{me.get('email')}>."
 
 
 @mcp.tool(annotations=ACTUALIZA)
 async def logout() -> str:
     """Cierra la sesión: olvida el token (de la memoria y del gestor de credenciales del SO)."""
+    global _token_suelto
     _keyring_clear()
-    _get_client().token = None
+    _get_client().token = _token_suelto = None
     return "Sesión cerrada: token olvidado."
 
 
@@ -1164,32 +1165,60 @@ async def edit_space_ai_profile(
 _REMOTE = re.compile(r"^(?:(?:https?|ssh|git)://(?:[^@/]+@)?([^/:]+)(?::\d+)?/|git@([^:/]+):)(.+)$", re.I)
 
 
-_DIRECCION = re.compile(r"(https?|git|ssh)://([^/?#]*)(.*)", re.I | re.S)
+_DIRECCION = re.compile(r"([a-z][a-z0-9+.-]*)://(\S*)", re.I)
+_SERVIDOR = re.compile(r"([^/?#\\]*)(.*)", re.S)
+_SERVIDOR_Y_PUERTO = re.compile(r"(\[[^\]]*\]|[^:\[\]]*)(:\d*)?")
+
+
+def _partes(text: str) -> tuple[str, str, str]:
+    """Lo que va detrás de `://`, en (usuario y clave, servidor, lo demás)."""
+    m = _SERVIDOR.fullmatch(text)
+    servidor, resto = (m.group(1), m.group(2)) if m is not None else (text, "")
+    usuario, _, host = servidor.rpartition("@")
+    return usuario, host, resto
 
 
 def _sin_clave(url: str) -> str:
-    """La dirección sin el usuario ni la clave que lleve (FV-21), igual que la guarda Foundry (FV-20):
-    así no sale de este equipo, y se reconoce la que ya estaba enlazada. En `ssh` se conserva el
-    usuario, que hace falta para conectar. Lo que no es una dirección vuelve como estaba."""
+    """La dirección sin el usuario ni la clave que lleve, con las reglas con que la guarda Foundry
+    (`strip_url_credentials`, FV-20): así no sale de este equipo, y se reconoce la que ya estaba
+    enlazada. En `ssh` se conserva el usuario, que hace falta para conectar. Lo que no es una
+    dirección vuelve como estaba."""
     url = url.strip()
     m = _DIRECCION.fullmatch(url)
     if m is None:
         return url
-    scheme, authority, rest = m.group(1).lower(), m.group(2), m.group(3)
-    # Una clave con `/`, `?` o `#` sin codificar corta la dirección antes de la `@`.
-    if "@" not in authority and "@" in rest and re.search(r":\D", authority):
-        raise FoundryError(
-            "Esa dirección parece llevar una clave y no se sabe dónde acaba. Pásala sin usuario ni clave."
-        )
-    userinfo, _, host = authority.rpartition("@")
-    user = userinfo.partition(":")[0] if scheme == "ssh" else ""
-    return f"{scheme}://{f'{user}@' if user else ''}{host}{rest}"
+    esquema = m.group(1).lower()
+    ssh = esquema.endswith("ssh")
+    usuario, host, resto = _partes(m.group(2))
+    # Una clave con `/`, `?` o `#` sin codificar corta la dirección antes de la `@`. Se nota en que el
+    # «puerto» no es un número, y entonces el servidor es lo que sigue a la `@`. En `ssh` no se puede
+    # saber: `ssh://servidor:equipo/repo` se escribe así sin llevar clave.
+    while not ssh and "@" in resto and _SERVIDOR_Y_PUERTO.fullmatch(host) is None:
+        usuario, host, resto = _partes(resto.partition("@")[2])
+    nombre = usuario.partition(":")[0] if ssh else ""
+    return f"{esquema}://{f'{nombre}@' if nombre else ''}{host}{resto}"
+
+
+def _datos_sin_clave(value: Any) -> Any:
+    """Lo mismo con cada dirección que haya dentro de los datos de un aporte (`meta`)."""
+    if isinstance(value, str):
+        return _sin_clave(value) if _DIRECCION.fullmatch(value.strip()) else value
+    if isinstance(value, dict):
+        return {k: _datos_sin_clave(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_datos_sin_clave(v) for v in value]
+    return value
+
+
+def _vinculos_sin_clave(links: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Los registros de repositorio, sin la clave que alguno guarde de antes de FV-20."""
+    return [{**lk, "url": _sin_clave(str(lk["url"]))} if lk.get("url") else lk for lk in links]
 
 
 def _repo_identity(url: str) -> str | None:
     """`host/ruta` de un remoto, para saber si dos direcciones son el mismo repositorio: la web y la
     de Git, con o sin `.git`, barra final o mayúsculas. None si no es un remoto (una carpeta)."""
-    m = _REMOTE.match(url.strip())
+    m = _REMOTE.match(_sin_clave(url))
     if m is None:
         return None
     path = m.group(3).split("?")[0].split("#")[0].strip("/").lower().removesuffix(".git")
@@ -1200,7 +1229,7 @@ def _repo_identity(url: str) -> str | None:
 async def list_space_repos(ctx: Ctx, space_id: str) -> list[dict[str, Any]]:
     """Los repositorios registrados en el Área: id, url, provider y label. Los enlaces de una
     tarjeta son otra cosa: `get_repo_links`."""
-    return await _prepare(ctx).list_space_repos(space_id)
+    return _vinculos_sin_clave(await _prepare(ctx).list_space_repos(space_id))
 
 
 @mcp.tool(annotations=ACTUALIZA)
@@ -1217,12 +1246,7 @@ async def add_space_repos(
     already: list[str] = []
     pending: list[str] = []
     errors: list[dict[str, str]] = []
-    for raw in urls:
-        try:
-            url = _sin_clave(raw)
-        except FoundryError as e:
-            errors.append({"url": f"{raw.strip().partition('://')[0]}://…", "error": str(e)})
-            continue
+    for url in (_sin_clave(u) for u in urls):
         identity = _repo_identity(url)
         if identity is None:
             pending.append(url)
@@ -1236,6 +1260,7 @@ async def add_space_repos(
                 continue
             known.add(identity)
             added.append(url)
+    repos = _vinculos_sin_clave(repos)
     return {"repos": repos, "added": added, "already": already, "pending": pending, "errors": errors}
 
 
@@ -1248,7 +1273,7 @@ async def remove_space_repo(
     client = _prepare(ctx, agent_model)
     url = _sin_clave(url)
     identity = _repo_identity(url)
-    repos = await client.list_space_repos(space_id)
+    repos = _vinculos_sin_clave(await client.list_space_repos(space_id))
     found = [r for r in repos if str(r["id"]) == url or str(r["url"]) == url] or [
         r for r in repos if identity is not None and _repo_identity(str(r["url"])) == identity
     ]
@@ -1257,7 +1282,8 @@ async def remove_space_repo(
     if len(found) > 1:
         cuales = "; ".join(f"{r['id']} ({r['url']})" for r in found)
         raise FoundryError(f"Hay {len(found)} registros de ese repositorio; usa el id: {cuales}.")
-    return {"removed": found[0], "repos": await client.unregister_space_repo(space_id, str(found[0]["id"]))}
+    left = await client.unregister_space_repo(space_id, str(found[0]["id"]))
+    return {"removed": found[0], "repos": _vinculos_sin_clave(left)}
 
 
 # ── tools: tableros ──────────────────────────────────────────────────────────
@@ -1822,15 +1848,6 @@ async def add_task_entry(
     )
 
 
-def _mismo_enlace(link: dict[str, Any], url: str) -> bool:
-    """¿Es `url` (ya sin clave) la de este vínculo? Uno antiguo puede conservar la suya."""
-    guardada = str(link.get("url"))
-    try:
-        return url in (guardada, _sin_clave(guardada))
-    except FoundryError:  # una dirección antigua que no se sabe leer
-        return False
-
-
 async def _ensure_repo_link(
     client: FoundryClient,
     initiative_id: str,
@@ -1846,10 +1863,10 @@ async def _ensure_repo_link(
     era lo que importaba guardar (salió cerrando FNV-317).
     """
     repo_url = _sin_clave(repo_url)
-    links = await client.list_repo_links(initiative_id, task_id)
-    if any(_mismo_enlace(lk, repo_url) for lk in links):
+    links = _vinculos_sin_clave(await client.list_repo_links(initiative_id, task_id))
+    if any(lk.get("url") == repo_url for lk in links):
         return links
-    return await client.link_repo(initiative_id, task_id, repo_url, kind, title)
+    return _vinculos_sin_clave(await client.link_repo(initiative_id, task_id, repo_url, kind, title))
 
 
 async def _repo_meta(
@@ -1997,7 +2014,7 @@ async def record_decision(
         repo_url = _sin_clave(repo_url)
         links = await _ensure_repo_link(client, initiative_id, task_id, repo_url)
         repo_link_id = next(
-            (lk["id"] for lk in links if _mismo_enlace(lk, repo_url)),
+            (lk["id"] for lk in links if lk.get("url") == repo_url),
             links[-1]["id"] if links else None,
         )
     result = await client.add_task_decision(
@@ -2444,7 +2461,7 @@ async def get_repo_links(
     """Lista los recursos de repositorio de una tarjeta: cada uno con `id` (del vínculo), `url`,
     `kind` (repository|branch|pull_request|commit) y `title`. Útil antes de `unlink_repo`.
     """
-    return await _prepare(ctx).list_repo_links(initiative_id, task_id)
+    return _vinculos_sin_clave(await _prepare(ctx).list_repo_links(initiative_id, task_id))
 
 
 @mcp.tool(annotations=BORRA)
@@ -2459,15 +2476,15 @@ async def unlink_repo(
     vínculo solo). Devuelve los vínculos restantes.
     """
     client = _prepare(ctx, agent_model)
-    links = await client.list_repo_links(initiative_id, task_id)
+    links = _vinculos_sin_clave(await client.list_repo_links(initiative_id, task_id))
     url = _sin_clave(url)
-    matches = [lk for lk in links if _mismo_enlace(lk, url)]
+    matches = [lk for lk in links if str(lk["url"]) == url]
     if not matches:
         raise FoundryError(f"La tarjeta {task_id} no tiene ningún repo vinculado con esa URL.")
     remaining = links
     for lk in matches:
         remaining = await client.unlink_repo(initiative_id, task_id, str(lk["id"]))
-    return remaining
+    return _vinculos_sin_clave(remaining)
 
 
 # ── tools: sprints (Scrum) ─────────────────────────────────────────────────────

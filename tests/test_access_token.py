@@ -95,12 +95,12 @@ class AccessTokenTests(IsolatedAsyncioTestCase):
 
     async def test_a_dead_remembered_one_opens_the_dialog(self) -> None:
         client = self._cliente(
-            lambda r: httpx.Response(401 if TOKEN in r.headers["Authorization"] else 200, json={})
+            lambda r: httpx.Response(401 if TOKEN in r.headers["Authorization"] else 200, json={"id": "u"})
         )
         self._entorno(client, llavero=TOKEN)
         self.ctx.elicit.return_value = SimpleNamespace(action="accept", data=LoginForm(token="nuevo"))
         await server._prepare(self.ctx).me()
-        # El pegado se comprueba antes de usarlo: por eso sale dos veces.
+        # El pegado se comprueba antes de usarlo, y por eso sale dos veces.
         self.assertEqual(self.vistos, [TOKEN, "nuevo", "nuevo"])
 
     async def test_the_console_says_it_needs_the_session(self) -> None:
@@ -156,7 +156,8 @@ class AccessTokenTests(IsolatedAsyncioTestCase):
         with self.assertRaises(FoundryError) as err:
             await client.me()
         self.assertNotIn(TOKEN, str(err.exception))
-        self.assertIsNone(err.exception.__cause__)  # tampoco por la traza
+        # Tampoco por la cadena de excepciones, que alguien podría registrar.
+        self.assertEqual((err.exception.__cause__, err.exception.__context__), (None, None))
 
     async def test_a_dead_pasted_token_is_neither_remembered_nor_used(self) -> None:
         """Con otra sesión recordada, `login` decía «Sesión iniciada» con la otra."""
@@ -172,8 +173,60 @@ class AccessTokenTests(IsolatedAsyncioTestCase):
         self.assertIn("no acepta ese token", str(err.exception))
         self.assertEqual((self.vistos, guardados, client.token), ([TOKEN], [], buena))
 
+    async def test_only_foundry_can_say_that_a_token_is_good(self) -> None:
+        """Una redirección o la página de un intermediario no confirman nada."""
+        for respuesta in (
+            httpx.Response(302, headers={"Location": "/login"}),
+            httpx.Response(200, html="<h1>Entra en la red del hotel</h1>"),
+            httpx.Response(200, json={}),
+            httpx.Response(503, json={"detail": "vuelve luego"}),
+        ):
+            client = self._cliente(lambda r, respuesta=respuesta: respuesta)  # type: ignore[misc]
+            self._entorno(client)
+            guardados = self._guardados()
+            client.token = "el-de-antes"
+            with self.assertRaises(FoundryError):
+                await self._login(token=TOKEN, remember=True)
+            self.assertEqual((guardados, client.token), ([], "el-de-antes"))
+
+    async def test_login_asks_once_so_nothing_can_change_in_between(self) -> None:
+        client = self._cliente(lambda r: httpx.Response(200, json={"id": "u", "display_name": "Ana"}))
+        self._entorno(client)
+        self._guardados()
+        await self._login(token=TOKEN, remember=True)
+        self.assertEqual(self.vistos, [TOKEN])
+
+    async def test_logout_forgets_the_pasted_token_too(self) -> None:
+        client = self._cliente(lambda r: httpx.Response(200, json={"id": "u"}))
+        self._entorno(client)
+        await self._login(token=TOKEN)
+        self.assertEqual(server._token_suelto, TOKEN)
+        await server.logout()
+        self.assertEqual((client.token, server._token_suelto), (None, None))
+
+    async def test_a_late_rejection_does_not_replace_the_session_just_opened(self) -> None:
+        """Una llamada salió con el token; mientras esperaba, alguien entró con otra cuenta. El 401 es
+        del token: antes se reautenticaba por la sesión nueva y se acababa en la recordada."""
+        nueva, recordada = _jwt(3600), _jwt(7200)
+
+        def responde(r: httpx.Request) -> httpx.Response:
+            if TOKEN in r.headers["Authorization"]:
+                client.token = nueva  # el `login` de la otra llamada, justo ahora
+                server._token_suelto = None
+                return httpx.Response(401, json={})
+            return httpx.Response(200, json={"id": "u"})
+
+        client = self._cliente(responde)
+        self._entorno(client, llavero=recordada)
+        client.token = TOKEN
+        await client.me()
+        self.assertEqual((self.vistos, client.token), ([TOKEN, nueva], nueva))
+        self.ctx.elicit.assert_not_awaited()
+
     async def test_a_good_pasted_token_is_remembered_only_if_asked(self) -> None:
-        client = self._cliente(lambda r: httpx.Response(200, json={"display_name": "Ana", "email": "a@b.c"}))
+        client = self._cliente(
+            lambda r: httpx.Response(200, json={"id": "u", "display_name": "Ana", "email": "a@b.c"})
+        )
         self._entorno(client)
         guardados = self._guardados()
         self.assertIn("Ana", await self._login(token=TOKEN))
@@ -187,7 +240,7 @@ class AccessTokenTests(IsolatedAsyncioTestCase):
         recordada = _jwt(3600)
         client = self._cliente(
             lambda r: httpx.Response(
-                401 if revocado and TOKEN in r.headers["Authorization"] else 200, json={}
+                401 if revocado and TOKEN in r.headers["Authorization"] else 200, json={"id": "u"}
             )
         )
         self._entorno(client, llavero=recordada)
@@ -209,7 +262,7 @@ class AccessTokenTests(IsolatedAsyncioTestCase):
         revocado = False
         client = self._cliente(
             lambda r: httpx.Response(
-                401 if revocado and TOKEN in r.headers["Authorization"] else 200, json={}
+                401 if revocado and TOKEN in r.headers["Authorization"] else 200, json={"id": "u"}
             )
         )
         renovada = _jwt(3600)

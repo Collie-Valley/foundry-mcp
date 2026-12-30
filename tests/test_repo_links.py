@@ -11,7 +11,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
 from foundry_mcp import server
-from foundry_mcp.foundry import FoundryClient, FoundryError
+from foundry_mcp.foundry import FoundryClient
 
 URL = "https://github.com/acme/repo/commit/5cb22aa"
 
@@ -100,18 +100,20 @@ class CredentialsInRepoUrlTests(IsolatedAsyncioTestCase):
             ("git@github.com:x/y.git", "git@github.com:x/y.git"),
             ("https://github.com/x/y/tree/paquete@1.0", "https://github.com/x/y/tree/paquete@1.0"),
             ("D:/local", "D:/local"),
+            ("https://ana:cla/ve@github.com/x/y", "https://github.com/x/y"),
+            ("https://ana:7abc#d@f@github.com/x/y", "https://github.com/x/y"),
+            ("git+https://ana:clave@github.com/x/y", "git+https://github.com/x/y"),
+            ("https://[2001:db8::1]/x/tree/p@1", "https://[2001:db8::1]/x/tree/p@1"),
+            ("https://ci.pe falló: avisar a ana@pe", "https://ci.pe falló: avisar a ana@pe"),
         ):
             self.assertEqual(server._sin_clave(escrita), limpia)
-
-    def test_if_it_cannot_tell_where_the_password_ends_it_stops(self) -> None:
-        with self.assertRaises(FoundryError) as err:
-            server._sin_clave("https://ana:cla/ve@github.com/x/y")
-        self.assertNotIn("cla/ve", str(err.exception))
 
     async def test_the_second_report_with_the_same_address_is_recorded(self) -> None:
         await server.report_progress(self.ctx, "ini", "t1", "avance", repo_url=CON_CLAVE)
         self.client.link_repo.assert_not_awaited()
         self.assertEqual(self.client.add_task_comment.await_args.kwargs["meta"]["repo_url"], URL)
+        # Con otro vínculo detrás: sin reconocer el suyo, la decisión se ataría al último.
+        self.client.list_repo_links.return_value.append({"id": "rl2", "url": "https://github.com/x/z"})
         await server.record_decision(self.ctx, "ini", "t1", "Elegí A", repo_url=CON_CLAVE)
         self.assertEqual(self.client.add_task_decision.await_args.kwargs["repo_link_id"], "rl1")
 
@@ -122,11 +124,30 @@ class CredentialsInRepoUrlTests(IsolatedAsyncioTestCase):
         self.client.unlink_repo.return_value = []
         await server.link_repo(self.ctx, "ini", "t1", CON_CLAVE)
         await server.report_verification(self.ctx, "ini", "t1", "ok", url=CON_CLAVE)
-        out = await server.add_space_repos(
-            self.ctx, "a1", [CON_CLAVE, "https://ana:clave-inventada/x@github.com/x/y"]
+        await server.add_task_entry(
+            self.ctx, "ini", "t1", "x", meta={"repo_url": CON_CLAVE, "mas": [{"url": CON_CLAVE}]}
         )
-        self.assertEqual((out["added"], len(out["errors"])), ([URL], 1))
+        out = await server.add_space_repos(self.ctx, "a1", [CON_CLAVE])
+        self.assertEqual(out["added"], [URL])
         self.client.list_repo_links.return_value = [{"id": "rl1", "url": URL}]
         await server.unlink_repo(self.ctx, "ini", "t1", CON_CLAVE)
         self.client.unlink_repo.assert_awaited_once()
         self.assertNotIn("clave-inventada", f"{self.client.mock_calls}{out}")
+
+    async def test_an_old_one_is_not_shown_to_the_agent(self) -> None:
+        """Un servidor sin FV-20 puede devolver direcciones guardadas con su clave."""
+        viejo = [{"id": "r1", "url": CON_CLAVE}, {"id": "r2", "url": "https://ana:cl@ve@github.com/x/y"}]
+        for nombre in ("list_repo_links", "list_space_repos", "unlink_repo", "unregister_space_repo"):
+            getattr(self.client, nombre).return_value = viejo
+        salidas = [
+            await server.get_repo_links(self.ctx, "ini", "t1"),
+            await server.link_repo(self.ctx, "ini", "t1", URL),
+            await server.unlink_repo(self.ctx, "ini", "t1", URL),
+            await server.list_space_repos(self.ctx, "a1"),
+            await server.add_space_repos(self.ctx, "a1", [URL, "git@github.com:x/y.git"]),
+            await server.remove_space_repo(self.ctx, "a1", "https://github.com/x/y"),
+        ]
+        self.assertNotIn("clave-inventada", str(salidas))
+        self.assertNotIn("cl@ve", str(salidas))
+        self.assertEqual(len(salidas[4]["already"]), 2)  # type: ignore[call-overload]
+        self.client.link_repo.assert_not_awaited()

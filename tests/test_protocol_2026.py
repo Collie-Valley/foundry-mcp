@@ -100,14 +100,16 @@ class ReauthOn2026Tests(IsolatedAsyncioTestCase):
 
     async def test_older_protocols_still_open_the_dialog_mid_call(self) -> None:
         respuesta = SimpleNamespace(action="accept", data=LoginForm(token="nuevo"))
+        cliente = AsyncMock(spec=FoundryClient, token=None)
         ctx: Any = SimpleNamespace(protocol_version="2025-11-25", elicit=AsyncMock(return_value=respuesta))
         with (
             patch.dict(os.environ, SIN_CREDENCIALES),
             patch("foundry_mcp.server._keyring_get", return_value=None),
-            patch("foundry_mcp.server._client", AsyncMock(spec=FoundryClient, token=None)),
+            patch("foundry_mcp.server._client", cliente),
         ):
             self.assertEqual(await server._reauth(ctx), "nuevo")
         ctx.elicit.assert_awaited_once()
+        cliente.whose_token.assert_awaited_once_with("nuevo")
 
 
 class ReadableErrorsTests(IsolatedAsyncioTestCase):

@@ -174,7 +174,9 @@ class BoardSettingsTests(_Base):
     async def test_the_longest_name_goes_through(self) -> None:
         """El servidor junta los espacios antes de contar: aquí se cuenta igual."""
         await server.edit_board_settings(CTX, "b1", title=f"  {'x' * 60}    {'y' * 59} ", sprint_capacity=999)
-        self.client.edit_board.assert_awaited_once()
+        enviado = self.client.edit_board.await_args.args[1]
+        self.assertEqual((" ".join(enviado["title"].split()), enviado["sprint_capacity"]),
+                         (f"{'x' * 60} {'y' * 59}", 999))  # fmt: skip
 
     async def test_a_half_saved_change_is_told(self) -> None:
         self.client.edit_board.side_effect = FoundryError("422", status=422)
