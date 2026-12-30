@@ -17,6 +17,8 @@ from urllib.parse import unquote
 import httpx
 from mcp.server.mcpserver.exceptions import ToolError
 
+from foundry_mcp.repo_urls import datos_sin_clave, sin_clave
+
 
 class FoundryError(ToolError):
     """Error legible de la API (status + detalle). Se devuelve como error de la herramienta MCP.
@@ -131,7 +133,13 @@ class FoundryClient:
         r = await self._send(method, path, headers, **kw)
         if r.status_code == 401 and self.reauth is not None:  # token expirado/ inválido
             # Si otra llamada ya cambió la sesión mientras esta esperaba, vale la nueva: el rechazado es
-            # `used`, y reautenticar por él cambiaría la que alguien acaba de abrir (FV-21).
+            # `used`, y reautenticar por él cambiaría la que alguien acaba de abrir (FV-21). Salvo que
+            # esto saliera con un token de acceso y ahora haya una sesión, que puede más: no se repite.
+            if self.token != used and is_access_token(used) and not is_access_token(self.token):
+                raise FoundryError(
+                    "Foundry rechazó el token de acceso con el que se pidió esto, y mientras tanto cambió "
+                    "la sesión. No se ha hecho: si sigue haciendo falta, pídelo otra vez."
+                )
             if self.token is None or self.token == used:
                 self.token = await self.reauth()  # interactivo si hace falta
             used = self.token
@@ -181,6 +189,10 @@ class FoundryClient:
     async def _list(self, method: str, path: str, **kw: Any) -> list[dict[str, Any]]:
         return cast(list[dict[str, Any]], await self._json(method, path, **kw))
 
+    async def _list_clean(self, method: str, path: str, **kw: Any) -> list[dict[str, Any]]:
+        """`_list`, sin la clave que lleve una dirección guardada antes de FV-20."""
+        return cast(list[dict[str, Any]], datos_sin_clave(await self._list(method, path, **kw)))
+
     # ── cuenta / espacios / miembros ─────────────────────────────────────────
     async def me(self) -> dict[str, Any]:
         return await self._obj("GET", "/me")
@@ -203,13 +215,13 @@ class FoundryClient:
         return await self._obj("PUT", f"/spaces/{space_id}/agent-profile", json=changes)
 
     async def list_space_repos(self, space_id: str) -> list[dict[str, Any]]:
-        return await self._list("GET", f"/spaces/{space_id}/repos")
+        return await self._list_clean("GET", f"/spaces/{space_id}/repos")
 
     async def register_space_repo(self, space_id: str, url: str) -> list[dict[str, Any]]:
-        return await self._list("POST", f"/spaces/{space_id}/repos", json={"url": url})
+        return await self._list_clean("POST", f"/spaces/{space_id}/repos", json={"url": sin_clave(url)})
 
     async def unregister_space_repo(self, space_id: str, repo_id: str) -> list[dict[str, Any]]:
-        return await self._list("DELETE", f"/spaces/{space_id}/repos/{repo_id}")
+        return await self._list_clean("DELETE", f"/spaces/{space_id}/repos/{repo_id}")
 
     async def list_members(self, space_id: str) -> list[dict[str, Any]]:
         return await self._list("GET", f"/spaces/{space_id}/members")
@@ -394,14 +406,14 @@ class FoundryClient:
     async def link_repo(
         self, initiative_id: str, task_id: str, url: str, kind: str, title: str
     ) -> list[dict[str, Any]]:
-        return await self._list(
+        return await self._list_clean(
             "POST",
             f"/initiatives/{initiative_id}/tasks/{task_id}/repo-links",
-            json={"url": url, "kind": kind, "title": title},
+            json={"url": sin_clave(url), "kind": kind, "title": title},
         )
 
     async def list_repo_links(self, initiative_id: str, task_id: str) -> list[dict[str, Any]]:
-        return await self._list(
+        return await self._list_clean(
             "GET", f"/initiatives/{initiative_id}/tasks/{task_id}/repo-links"
         )
 
@@ -409,15 +421,19 @@ class FoundryClient:
         self, initiative_id: str, task_id: str, link_id: str
     ) -> list[dict[str, Any]]:
         """DELETE de un vínculo de repo por su id; devuelve los restantes de la tarjeta."""
-        return await self._list(
+        return await self._list_clean(
             "DELETE", f"/initiatives/{initiative_id}/tasks/{task_id}/repo-links/{link_id}"
         )
 
     # ── historial estructurado (ADR-0014, E4/E6) ─────────────────────────────
     async def get_task_history(self, initiative_id: str, task_id: str) -> list[dict[str, Any]]:
-        return await self._list(
-            "GET", f"/initiatives/{initiative_id}/tasks/{task_id}/history"
-        )
+        entries = await self._list("GET", f"/initiatives/{initiative_id}/tasks/{task_id}/history")
+        for e in entries:
+            if e.get("field") == "repo_link":  # `<tipo>:<url>`
+                for lado in ("from_value", "to_value"):
+                    tipo, sep, url = str(e.get(lado) or "").partition(":")
+                    e[lado] = f"{tipo}{sep}{sin_clave(url)}" or None
+        return entries
 
     # ── sprints (ADR-0014, E5/E6) ────────────────────────────────────────────
     async def list_sprints(self, initiative_id: str) -> list[dict[str, Any]]:
@@ -456,7 +472,7 @@ class FoundryClient:
     async def list_task_comments(
         self, initiative_id: str, task_id: str
     ) -> list[dict[str, Any]]:
-        return await self._list(
+        return await self._list_clean(
             "GET", f"/initiatives/{initiative_id}/tasks/{task_id}/comments"
         )
 
@@ -484,7 +500,7 @@ class FoundryClient:
             "entry_kind": entry_kind,
         }
         if meta is not None:
-            payload["meta"] = meta
+            payload["meta"] = datos_sin_clave(meta)
         if as_agent and agent_source is not None:
             payload["agent_source"] = agent_source
         if as_agent and agent_model is not None:

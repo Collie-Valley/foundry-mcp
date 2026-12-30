@@ -62,6 +62,8 @@ class AccessTokenTests(IsolatedAsyncioTestCase):
             patch("foundry_mcp.server._client", client),
             patch("foundry_mcp.server._token_suelto", None),
             patch("foundry_mcp.server._keyring_get", return_value=llavero),
+            patch("foundry_mcp.server._keyring_set"),
+            patch("foundry_mcp.server._keyring_clear"),
             patch("foundry_mcp.server._agent_source", return_value="codex"),
         ):
             parche.start()
@@ -218,10 +220,28 @@ class AccessTokenTests(IsolatedAsyncioTestCase):
 
         client = self._cliente(responde)
         self._entorno(client, llavero=recordada)
+        # Lo que se pidió con el token no se repite con la sesión de una persona, que puede más.
         client.token = TOKEN
-        await client.me()
-        self.assertEqual((self.vistos, client.token), ([TOKEN, nueva], nueva))
+        with self.assertRaises(FoundryError) as err:
+            await client.me()
+        self.assertIn("No se ha hecho", str(err.exception))
+        self.assertEqual((self.vistos, client.token), ([TOKEN], nueva))
         self.ctx.elicit.assert_not_awaited()
+
+    async def test_two_calls_with_an_expired_session_share_the_renewed_one(self) -> None:
+        caducada, nueva, otra = _jwt(-10), _jwt(3600), _jwt(7200)
+
+        def responde(r: httpx.Request) -> httpx.Response:
+            if caducada in r.headers["Authorization"]:
+                client.token = nueva  # la otra llamada acaba de renovarla
+                return httpx.Response(401, json={})
+            return httpx.Response(200, json={"id": "u"})
+
+        client = self._cliente(responde)
+        self._entorno(client, llavero=otra)
+        client.token = caducada
+        await client.me()
+        self.assertEqual((self.vistos, client.token), ([caducada, nueva], nueva))
 
     async def test_a_good_pasted_token_is_remembered_only_if_asked(self) -> None:
         client = self._cliente(

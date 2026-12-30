@@ -75,7 +75,8 @@ class RegistryTests(IsolatedAsyncioTestCase):
 
     async def test_calls_return_plain_content_once(self) -> None:
         """Sin outputSchema, el resultado viaja una vez (texto), no también como structuredContent."""
-        result = await server.mcp.call_tool("logout", {})
+        with patch("foundry_mcp.server._keyring_clear"):  # si no, borra la sesión de quien desarrolla
+            result = await server.mcp.call_tool("logout", {})
         self.assertIsNone(result.structured_content)
         self.assertEqual(result.content[0].text, "Sesión cerrada: token olvidado.")
 

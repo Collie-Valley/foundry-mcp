@@ -7,11 +7,14 @@ falló entero con «400: Esa URL ya está vinculada a la tarjeta». El avance er
 from __future__ import annotations
 
 from typing import Any
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, patch
 
+import httpx
+
 from foundry_mcp import server
-from foundry_mcp.foundry import FoundryClient
+from foundry_mcp.foundry import FoundryClient, FoundryError
+from foundry_mcp.repo_urls import clave_cortada, sin_clave
 
 URL = "https://github.com/acme/repo/commit/5cb22aa"
 
@@ -74,14 +77,58 @@ class RepeatedRepoLinkTests(IsolatedAsyncioTestCase):
 
 
 CON_CLAVE = "HTTPS://ana:clave-inventada@github.com/acme/repo/commit/5cb22aa"
+PARTIDA = "https://ana:clave/inventada@github.com/x/y"
 
 
-class CredentialsInRepoUrlTests(IsolatedAsyncioTestCase):
-    """FV-21: Foundry guarda la dirección sin la clave (FV-20). Si aquí se comparaba con ella, el
-    segundo avance con la misma dirección se perdía; y la clave no tiene por qué salir del equipo."""
+class RepoUrlTests(TestCase):
+    """FV-21: las mismas reglas con las que Foundry guarda la dirección (FV-20)."""
+
+    def test_only_the_credentials_go_away(self) -> None:
+        for escrita, limpia in (
+            (CON_CLAVE, URL),
+            ("https://clave-inventada@github.com/x/y", "https://github.com/x/y"),
+            ("https://ana:cl@ve@github.com/x/y", "https://github.com/x/y"),
+            ("https://CASA\\ana:clave@github.com/x/y", "https://github.com/x/y"),
+            ("https://ana:clave@github.com/equipo uno/y", "https://github.com/equipo uno/y"),
+            ("git+https://ana:clave@github.com/x/y", "git+https://github.com/x/y"),
+            ("ssh://git:clave@gitlab.com:2222/x/y", "ssh://git@gitlab.com:2222/x/y"),
+            # Lo que no lleva clave se queda como está.
+            ("ssh://git@github.com:x/y.git", "ssh://git@github.com:x/y.git"),
+            ("git@github.com:x/y.git", "git@github.com:x/y.git"),
+            ("https://github.com/x/y/tree/paquete@1.0", "https://github.com/x/y/tree/paquete@1.0"),
+            ("https://[2001:db8::1]:8443/x/p@1", "https://[2001:db8::1]:8443/x/p@1"),
+            ("https://ci.pe falló: avisar a ana@pe", "https://ci.pe falló: avisar a ana@pe"),
+            ("D:/local", "D:/local"),
+        ):
+            self.assertEqual(sin_clave(escrita), limpia)
+            self.assertFalse(clave_cortada(escrita), escrita)
+
+    def test_a_password_that_cuts_the_address_never_survives(self) -> None:
+        for escrita, limpia in (
+            ("https://ana:cla/ve@github.com/x/y", "https://github.com/x/y"),
+            ("https://ana:7abc#de@github.com/x/y", "https://github.com/x/y"),
+            ("https://ana:cla/ve@dos/tres@github.com/x/y", "https://github.com/x/y"),
+            ("https://ana:cla ve@github.com/x/y", "https://github.com/x/y"),
+            ("ssh://git:7abc/def@github.com/x/y", "ssh://git@github.com/x/y"),
+        ):
+            self.assertTrue(clave_cortada(escrita), escrita)
+            self.assertEqual(sin_clave(escrita), limpia)
+
+
+class CredentialsInRepoLinksTests(IsolatedAsyncioTestCase):
+    """Contra un Foundry de mentira que guarda lo que se le manda y devuelve lo que ya tenía."""
 
     def setUp(self) -> None:
-        self.client = _cliente(ya_enlazado=True)
+        self.enviado: list[str] = []
+        self.guardado: list[dict[str, Any]] = []
+
+        def foundry(r: httpx.Request) -> httpx.Response:
+            self.enviado.append(f"{r.url} {r.content.decode()}")
+            return httpx.Response(200, json=self.guardado if "comments" not in r.url.path else {"id": "c1"})
+
+        self.client = FoundryClient("https://foundry.test/api/v1")
+        self.client._c = httpx.AsyncClient(transport=httpx.MockTransport(foundry))
+        self.client.token = "x"
         for parche in (
             patch("foundry_mcp.server._prepare", return_value=self.client),
             patch("foundry_mcp.server._agent_source", return_value="codex"),
@@ -90,55 +137,32 @@ class CredentialsInRepoUrlTests(IsolatedAsyncioTestCase):
             self.addCleanup(parche.stop)
         self.ctx: Any = object()
 
-    def test_only_the_credentials_go_away(self) -> None:
-        for escrita, limpia in (
-            (CON_CLAVE, URL),
-            ("https://clave-inventada@github.com/x/y", "https://github.com/x/y"),
-            ("https://ana:cl@ve@github.com/x/y", "https://github.com/x/y"),
-            ("ssh://git:clave@gitlab.com:2222/x/y", "ssh://git@gitlab.com:2222/x/y"),
-            ("ssh://git@github.com:x/y.git", "ssh://git@github.com:x/y.git"),
-            ("git@github.com:x/y.git", "git@github.com:x/y.git"),
-            ("https://github.com/x/y/tree/paquete@1.0", "https://github.com/x/y/tree/paquete@1.0"),
-            ("D:/local", "D:/local"),
-            ("https://ana:cla/ve@github.com/x/y", "https://github.com/x/y"),
-            ("https://ana:7abc#d@f@github.com/x/y", "https://github.com/x/y"),
-            ("git+https://ana:clave@github.com/x/y", "git+https://github.com/x/y"),
-            ("https://[2001:db8::1]/x/tree/p@1", "https://[2001:db8::1]/x/tree/p@1"),
-            ("https://ci.pe falló: avisar a ana@pe", "https://ci.pe falló: avisar a ana@pe"),
-        ):
-            self.assertEqual(server._sin_clave(escrita), limpia)
-
     async def test_the_second_report_with_the_same_address_is_recorded(self) -> None:
+        """Se comparaba con la clave puesta, no coincidía, y el avance se perdía con un 400."""
+        self.guardado = [{"id": "rl1", "url": URL}, {"id": "rl2", "url": "https://github.com/x/z"}]
         await server.report_progress(self.ctx, "ini", "t1", "avance", repo_url=CON_CLAVE)
-        self.client.link_repo.assert_not_awaited()
-        self.assertEqual(self.client.add_task_comment.await_args.kwargs["meta"]["repo_url"], URL)
-        # Con otro vínculo detrás: sin reconocer el suyo, la decisión se ataría al último.
-        self.client.list_repo_links.return_value.append({"id": "rl2", "url": "https://github.com/x/z"})
         await server.record_decision(self.ctx, "ini", "t1", "Elegí A", repo_url=CON_CLAVE)
-        self.assertEqual(self.client.add_task_decision.await_args.kwargs["repo_link_id"], "rl1")
+        self.assertEqual([e for e in self.enviado if "repo-links {" in e], [])
+        self.assertIn(URL, self.enviado[1])
+        self.assertIn('"rl1"', self.enviado[-1])  # la suya, no la última
 
     async def test_it_never_leaves_this_machine(self) -> None:
-        self.client.list_repo_links.return_value = []
-        self.client.list_space_repos.return_value = []
-        self.client.register_space_repo.return_value = []
-        self.client.unlink_repo.return_value = []
         await server.link_repo(self.ctx, "ini", "t1", CON_CLAVE)
         await server.report_verification(self.ctx, "ini", "t1", "ok", url=CON_CLAVE)
-        await server.add_task_entry(
-            self.ctx, "ini", "t1", "x", meta={"repo_url": CON_CLAVE, "mas": [{"url": CON_CLAVE}]}
-        )
-        out = await server.add_space_repos(self.ctx, "a1", [CON_CLAVE])
-        self.assertEqual(out["added"], [URL])
-        self.client.list_repo_links.return_value = [{"id": "rl1", "url": URL}]
-        await server.unlink_repo(self.ctx, "ini", "t1", CON_CLAVE)
-        self.client.unlink_repo.assert_awaited_once()
-        self.assertNotIn("clave-inventada", f"{self.client.mock_calls}{out}")
+        await server.report_progress(self.ctx, "ini", "t1", "x", checklist=[CON_CLAVE], repo_url=CON_CLAVE)
+        await server.add_task_entry(self.ctx, "ini", "t1", "x", meta={"mas": [{"url": CON_CLAVE}]})
+        out = await server.add_space_repos(self.ctx, "a1", [CON_CLAVE, PARTIDA])
+        self.assertEqual((out["added"], [e["url"] for e in out["errors"]]), ([URL], ["https://github.com/x/y"]))
+        with self.assertRaises(FoundryError):
+            await server.link_repo(self.ctx, "ini", "t1", PARTIDA)
+        self.assertIn("acme/repo", str(self.enviado))
+        self.assertNotIn("inventada", f"{self.enviado}{out}")
 
     async def test_an_old_one_is_not_shown_to_the_agent(self) -> None:
-        """Un servidor sin FV-20 puede devolver direcciones guardadas con su clave."""
-        viejo = [{"id": "r1", "url": CON_CLAVE}, {"id": "r2", "url": "https://ana:cl@ve@github.com/x/y"}]
-        for nombre in ("list_repo_links", "list_space_repos", "unlink_repo", "unregister_space_repo"):
-            getattr(self.client, nombre).return_value = viejo
+        self.guardado = [
+            {"id": "r1", "url": CON_CLAVE, "meta": {"repo_url": CON_CLAVE}},
+            {"id": "r2", "url": PARTIDA},
+        ]
         salidas = [
             await server.get_repo_links(self.ctx, "ini", "t1"),
             await server.link_repo(self.ctx, "ini", "t1", URL),
@@ -146,8 +170,16 @@ class CredentialsInRepoUrlTests(IsolatedAsyncioTestCase):
             await server.list_space_repos(self.ctx, "a1"),
             await server.add_space_repos(self.ctx, "a1", [URL, "git@github.com:x/y.git"]),
             await server.remove_space_repo(self.ctx, "a1", "https://github.com/x/y"),
+            await server.get_task_comments(self.ctx, "ini", "t1"),
         ]
-        self.assertNotIn("clave-inventada", str(salidas))
-        self.assertNotIn("cl@ve", str(salidas))
+        self.assertNotIn("inventada", str(salidas))
         self.assertEqual(len(salidas[4]["already"]), 2)  # type: ignore[call-overload]
-        self.client.link_repo.assert_not_awaited()
+        self.guardado = [{"field": "repo_link", "from_value": None, "to_value": f"commit:{PARTIDA}"}]
+        [entrada] = await server.get_task_history(self.ctx, "ini", "t1")
+        self.assertEqual((entrada["from_value"], entrada["to_value"]), (None, "commit:https://github.com/x/y"))
+
+
+if __name__ == "__main__":
+    import unittest
+
+    unittest.main()
