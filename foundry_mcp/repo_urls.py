@@ -14,11 +14,11 @@ _URL = re.compile(r"([a-z][a-z0-9+.-]*)://(.*)", re.I | re.S)
 _SERVIDOR = re.compile(r"([^/?#]*)(.*)", re.S)
 _HOST_Y_PUERTO = re.compile(r"(?:\[[^\]]*\]|[^:\[\]]*)(?::([0-9]{1,5}))?")
 # Dentro de un texto acaba en el primer espacio, donde empieza otra, en su paréntesis si es un enlace de
-# Markdown, o en una coma si no hay dos puntos antes de la `@`: sin ellos no hay clave
+# Markdown, o en una coma si detrás hay una `@` pero no unos dos puntos y otra: sin ellos no hay clave
 # («https://ci.pe,ok,ana@casa.pe»).
 _INICIO = r"[a-z][a-z0-9+.-]{0,20}://"
 _EN_UN_TEXTO = re.compile(
-    rf"{_INICIO}[^\s/?#@:,;|]+(?=[,;|][^\s:@]*@)"
+    rf"{_INICIO}[^\s/?#@:,;|]+(?=[,;|][^\s:@]*@(?![^\s:]*:(?!//)[^\s@]*@))"
     rf"|(?<=\(){_INICIO}(?:(?!{_INICIO})[^\s)])+"
     rf"|{_INICIO}(?:(?!{_INICIO})\S)+",
     re.I,
