@@ -8,6 +8,8 @@ La cuenta usada debe ser miembro (colaborador/dueño) de los espacios que quiera
 
 from __future__ import annotations
 
+import base64
+import json
 import re
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
@@ -56,6 +58,17 @@ def set_agent_identity(source: str | None, model: str | None) -> None:
 def is_access_token(token: str | None) -> bool:
     """¿Es un token de acceso de Tu cuenta (`fdy_…`, FV-10) y no el JWT de una sesión?"""
     return token is not None and token.startswith("fdy_")
+
+
+def _account(token: str | None) -> str | None:
+    """De quién es una sesión, según su JWT (sin verificarlo: eso lo hace Foundry). None si no lo dice,
+    como un token de acceso."""
+    try:
+        body = (token or "").split(".")[1]
+        sub = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))).get("sub")
+    except (IndexError, ValueError, AttributeError):
+        return None
+    return str(sub) if sub else None
 
 
 def _bearer(token: str) -> dict[str, str]:
@@ -132,16 +145,16 @@ class FoundryClient:
             headers["X-Foundry-Agent-Model"] = model
         r = await self._send(method, path, headers, **kw)
         if r.status_code == 401 and self.reauth is not None:  # token expirado/ inválido
-            # Si otra llamada ya cambió la sesión mientras esta esperaba, vale la nueva: el rechazado es
-            # `used`, y reautenticar por él cambiaría la que alguien acaba de abrir (FV-21). Salvo que
-            # esto saliera con un token de acceso y ahora haya una sesión, que puede más: no se repite.
-            if self.token != used and is_access_token(used) and not is_access_token(self.token):
-                raise FoundryError(
-                    "Foundry rechazó el token de acceso con el que se pidió esto, y mientras tanto cambió "
-                    "la sesión. No se ha hecho: si sigue haciendo falta, pídelo otra vez."
-                )
+            # El rechazado es `used`. Si otra llamada cambió la sesión mientras esta esperaba, reautenticar
+            # pisaría la que alguien acaba de abrir (FV-21). Con la nueva solo se repite si es la misma
+            # persona: la de otra cuenta, o la de quien antes usaba un token, puede poder más.
             if self.token is None or self.token == used:
                 self.token = await self.reauth()  # interactivo si hace falta
+            elif _account(used) is None or _account(used) != _account(self.token):
+                raise FoundryError(
+                    "Foundry rechazó la sesión con la que se pidió esto, y mientras tanto se abrió otra. "
+                    "No se ha hecho: si sigue haciendo falta, pídelo otra vez."
+                )
             used = self.token
             headers |= _bearer(used)
             r = await self._send(method, path, headers, **kw)
@@ -472,9 +485,8 @@ class FoundryClient:
     async def list_task_comments(
         self, initiative_id: str, task_id: str
     ) -> list[dict[str, Any]]:
-        return await self._list_clean(
-            "GET", f"/initiatives/{initiative_id}/tasks/{task_id}/comments"
-        )
+        comments = await self._list("GET", f"/initiatives/{initiative_id}/tasks/{task_id}/comments")
+        return [{**c, "meta": datos_sin_clave(c.get("meta"))} for c in comments]
 
     async def add_task_comment(
         self,

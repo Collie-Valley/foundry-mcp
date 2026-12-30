@@ -90,6 +90,8 @@ class RepoUrlTests(TestCase):
             ("https://ana:cl@ve@github.com/x/y", "https://github.com/x/y"),
             ("https://CASA\\ana:clave@github.com/x/y", "https://github.com/x/y"),
             ("https://ana:clave@github.com/equipo uno/y", "https://github.com/equipo uno/y"),
+            ("https://Ana Luz:clave@github.com/x/y", "https://github.com/x/y"),
+            ("https://ana:cla ve@github.com/x/y", "https://github.com/x/y"),
             ("git+https://ana:clave@github.com/x/y", "git+https://github.com/x/y"),
             ("ssh://git:clave@gitlab.com:2222/x/y", "ssh://git@gitlab.com:2222/x/y"),
             # Lo que no lleva clave se queda como está.
@@ -97,7 +99,7 @@ class RepoUrlTests(TestCase):
             ("git@github.com:x/y.git", "git@github.com:x/y.git"),
             ("https://github.com/x/y/tree/paquete@1.0", "https://github.com/x/y/tree/paquete@1.0"),
             ("https://[2001:db8::1]:8443/x/p@1", "https://[2001:db8::1]:8443/x/p@1"),
-            ("https://ci.pe falló: avisar a ana@pe", "https://ci.pe falló: avisar a ana@pe"),
+            ("https://ci.pe/1 falló: avisar a ana@pe", "https://ci.pe/1 falló: avisar a ana@pe"),
             ("D:/local", "D:/local"),
         ):
             self.assertEqual(sin_clave(escrita), limpia)
@@ -107,8 +109,10 @@ class RepoUrlTests(TestCase):
         for escrita, limpia in (
             ("https://ana:cla/ve@github.com/x/y", "https://github.com/x/y"),
             ("https://ana:7abc#de@github.com/x/y", "https://github.com/x/y"),
-            ("https://ana:cla/ve@dos/tres@github.com/x/y", "https://github.com/x/y"),
-            ("https://ana:cla ve@github.com/x/y", "https://github.com/x/y"),
+            ("https://ana:#7cla@github.com/x/y", "https://github.com/x/y"),
+            ("https://ana:99999/cla@github.com/x/y", "https://github.com/x/y"),
+            # Con dos `@` no se sabe cuál es el servidor: si se adivina, puede pasar por otro repo.
+            ("https://ana:cla/ve@github.com/x/tree/@otro.pe/x/y", "https://…"),
             ("ssh://git:7abc/def@github.com/x/y", "ssh://git@github.com/x/y"),
         ):
             self.assertTrue(clave_cortada(escrita), escrita)
@@ -124,7 +128,8 @@ class CredentialsInRepoLinksTests(IsolatedAsyncioTestCase):
 
         def foundry(r: httpx.Request) -> httpx.Response:
             self.enviado.append(f"{r.url} {r.content.decode()}")
-            return httpx.Response(200, json=self.guardado if "comments" not in r.url.path else {"id": "c1"})
+            aporte = r.method == "POST" and r.url.path.endswith("/comments")
+            return httpx.Response(200, json={"id": "c1"} if aporte else self.guardado)
 
         self.client = FoundryClient("https://foundry.test/api/v1")
         self.client._c = httpx.AsyncClient(transport=httpx.MockTransport(foundry))
@@ -149,7 +154,8 @@ class CredentialsInRepoLinksTests(IsolatedAsyncioTestCase):
     async def test_it_never_leaves_this_machine(self) -> None:
         await server.link_repo(self.ctx, "ini", "t1", CON_CLAVE)
         await server.report_verification(self.ctx, "ini", "t1", "ok", url=CON_CLAVE)
-        await server.report_progress(self.ctx, "ini", "t1", "x", checklist=[CON_CLAVE], repo_url=CON_CLAVE)
+        pasos = [f"[x] {CON_CLAVE}"]
+        await server.report_progress(self.ctx, "ini", "t1", "x", checklist=pasos, repo_url=CON_CLAVE)
         await server.add_task_entry(self.ctx, "ini", "t1", "x", meta={"mas": [{"url": CON_CLAVE}]})
         out = await server.add_space_repos(self.ctx, "a1", [CON_CLAVE, PARTIDA])
         self.assertEqual((out["added"], [e["url"] for e in out["errors"]]), ([URL], ["https://github.com/x/y"]))
@@ -160,7 +166,7 @@ class CredentialsInRepoLinksTests(IsolatedAsyncioTestCase):
 
     async def test_an_old_one_is_not_shown_to_the_agent(self) -> None:
         self.guardado = [
-            {"id": "r1", "url": CON_CLAVE, "meta": {"repo_url": CON_CLAVE}},
+            {"id": "r1", "url": CON_CLAVE},
             {"id": "r2", "url": PARTIDA},
         ]
         salidas = [
@@ -170,10 +176,17 @@ class CredentialsInRepoLinksTests(IsolatedAsyncioTestCase):
             await server.list_space_repos(self.ctx, "a1"),
             await server.add_space_repos(self.ctx, "a1", [URL, "git@github.com:x/y.git"]),
             await server.remove_space_repo(self.ctx, "a1", "https://github.com/x/y"),
-            await server.get_task_comments(self.ctx, "ini", "t1"),
         ]
         self.assertNotIn("inventada", str(salidas))
         self.assertEqual(len(salidas[4]["already"]), 2)  # type: ignore[call-overload]
+        # De un comentario se limpian sus datos; el texto lo escribió alguien y se lee tal cual.
+        self.guardado = [
+            {"content": CON_CLAVE, "meta": {"repo_url": CON_CLAVE}},
+            {"content": "x", "meta": None},
+        ]
+        con_datos, sin_datos = await server.get_task_comments(self.ctx, "ini", "t1")
+        self.assertEqual((con_datos["content"], con_datos["meta"]), (CON_CLAVE, {"repo_url": URL}))
+        self.assertIsNone(sin_datos["meta"])
         self.guardado = [{"field": "repo_link", "from_value": None, "to_value": f"commit:{PARTIDA}"}]
         [entrada] = await server.get_task_history(self.ctx, "ini", "t1")
         self.assertEqual((entrada["from_value"], entrada["to_value"]), (None, "commit:https://github.com/x/y"))

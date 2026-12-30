@@ -22,8 +22,8 @@ SIN_CREDENCIALES = {"FOUNDRY_TOKEN": "", "FOUNDRY_EMAIL": "", "FOUNDRY_PASSWORD"
 TOKEN = "fdy_un-token-de-prueba-abcd"
 
 
-def _jwt(dentro_de: float) -> str:
-    cuerpo = base64.urlsafe_b64encode(json.dumps({"exp": time.time() + dentro_de}).encode())
+def _jwt(dentro_de: float, sub: str = "ana") -> str:
+    cuerpo = base64.urlsafe_b64encode(json.dumps({"sub": sub, "exp": time.time() + dentro_de}).encode())
     return f"x.{cuerpo.decode().rstrip('=')}.y"
 
 
@@ -209,10 +209,19 @@ class AccessTokenTests(IsolatedAsyncioTestCase):
     async def test_a_late_rejection_does_not_replace_the_session_just_opened(self) -> None:
         """Una llamada salió con el token; mientras esperaba, alguien entró con otra cuenta. El 401 es
         del token: antes se reautenticaba por la sesión nueva y se acababa en la recordada."""
-        nueva, recordada = _jwt(3600), _jwt(7200)
+        for usado, nueva in (
+            (TOKEN, _jwt(3600)),
+            (TOKEN, "fdy_de-otra-cuenta"),
+            (_jwt(-10), _jwt(3600, sub="berta")),
+            (_jwt(-10), "fdy_de-otra-cuenta"),
+        ):
+            with self.subTest(usado=usado[:4], nueva=nueva[:4]):
+                self.vistos.clear()
+                await self._rechazo_tardio(usado, nueva, recordada=_jwt(7200))
 
+    async def _rechazo_tardio(self, usado: str, nueva: str, recordada: str) -> None:
         def responde(r: httpx.Request) -> httpx.Response:
-            if TOKEN in r.headers["Authorization"]:
+            if usado in r.headers["Authorization"]:
                 client.token = nueva  # el `login` de la otra llamada, justo ahora
                 server._token_suelto = None
                 return httpx.Response(401, json={})
@@ -220,12 +229,12 @@ class AccessTokenTests(IsolatedAsyncioTestCase):
 
         client = self._cliente(responde)
         self._entorno(client, llavero=recordada)
-        # Lo que se pidió con el token no se repite con la sesión de una persona, que puede más.
-        client.token = TOKEN
+        # Lo que se pidió con una sesión no se repite con la de otra cuenta: puede poder más.
+        client.token = usado
         with self.assertRaises(FoundryError) as err:
             await client.me()
         self.assertIn("No se ha hecho", str(err.exception))
-        self.assertEqual((self.vistos, client.token), ([TOKEN], nueva))
+        self.assertEqual((self.vistos, client.token), ([usado], nueva))
         self.ctx.elicit.assert_not_awaited()
 
     async def test_two_calls_with_an_expired_session_share_the_renewed_one(self) -> None:

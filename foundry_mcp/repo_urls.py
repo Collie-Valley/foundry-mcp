@@ -11,8 +11,9 @@ import re
 from typing import Any
 
 _URL = re.compile(r"([a-z][a-z0-9+.-]*)://(.*)", re.I | re.S)
-_SERVIDOR = re.compile(r"([^/?#\s]*)(.*)", re.S)
-_HOST_Y_PUERTO = re.compile(r"(\[[^\]]*\]|[^:\[\]]*)(:\d*)?")
+_SERVIDOR = re.compile(r"([^/?#]*)(.*)", re.S)
+_HOST_Y_PUERTO = re.compile(r"(?:\[[^\]]*\]|[^:\[\]]*)(?::(\d{1,5}))?")
+_EN_UN_TEXTO = re.compile(r"[a-z][a-z0-9+.-]*://\S+", re.I)
 
 
 def _partes(url: str) -> tuple[str, str, str, str] | None:
@@ -27,36 +28,38 @@ def _partes(url: str) -> tuple[str, str, str, str] | None:
 
 def clave_cortada(url: str) -> bool:
     """¿Lleva una clave con `/`, `?` o `#` sin codificar, que corta la dirección antes de la `@`? Se
-    nota en que el «puerto» no es un número. No se sabe a ciencia cierta dónde acaba."""
+    nota en que el «puerto» no es un puerto. No se sabe a ciencia cierta dónde acaba."""
     partes = _partes(url)
     if partes is None:
         return False
     esquema, usuario, host, resto = partes
-    if esquema.endswith("ssh") and usuario:  # `ssh://git@servidor:equipo/repo` se escribe así
-        return False
-    return "@" in resto and _HOST_Y_PUERTO.fullmatch(host) is None
+    if "@" not in resto or (esquema.endswith("ssh") and usuario):
+        return False  # `ssh://git@servidor:equipo/repo` se escribe así
+    m = _HOST_Y_PUERTO.fullmatch(host)
+    return m is None or int(m.group(1) or 0) > 65535
 
 
 def sin_clave(url: str) -> str:
     """La dirección, limpia. En `ssh` se conserva el usuario, que hace falta para conectar. Si la clave
-    está cortada, se quita hasta la última `@`: puede sobrar algo, pero la clave no queda. Lo que no
-    es una dirección vuelve como estaba."""
+    corta la dirección, el servidor es lo que sigue a la `@`; con varias no se sabe, y se oculta
+    (`https://…`) en vez de adivinarla. Lo que no es una dirección vuelve como estaba."""
     partes = _partes(url)
     if partes is None:
         return url
     esquema, usuario, host, resto = partes
     if clave_cortada(url):
-        usuario = host
-        host, resto = "", resto.rpartition("@")[2]
+        usuario, host, resto = host, "", resto.partition("@")[2]
+        if "@" in resto:
+            return f"{esquema}://…"
     nombre = usuario.partition(":")[0] if esquema.endswith("ssh") else ""
     return f"{esquema}://{f'{nombre}@' if nombre else ''}{host}{resto}"
 
 
 def datos_sin_clave(value: Any) -> Any:
-    """Lo mismo con cada dirección que haya dentro de un JSON. Una suelta en mitad de un texto no se
-    toca: eso lo escribió alguien."""
+    """Lo mismo con cada dirección que haya dentro de un JSON, también en mitad de un texto: un paso
+    del checklist es «[x] https://…»."""
     if isinstance(value, str):
-        return sin_clave(value)
+        return _EN_UN_TEXTO.sub(lambda m: sin_clave(m.group()), sin_clave(value))
     if isinstance(value, dict):
         return {k: datos_sin_clave(v) for k, v in value.items()}
     if isinstance(value, list):
