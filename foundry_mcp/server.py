@@ -37,7 +37,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from foundry_mcp import __version__
 from foundry_mcp.config import load_config
-from foundry_mcp.foundry import FoundryClient, FoundryError, set_agent_identity
+from foundry_mcp.foundry import FoundryClient, FoundryError, is_access_token, set_agent_identity
 
 # El contexto de cada llamada, con los parámetros que pide mypy estricto: un lifespan que no usamos
 # y el tipo de petición, que depende del transporte. El SDK lo inyecta reconociendo esta anotación,
@@ -158,7 +158,11 @@ class LoginForm(Formulario):
     email: str = Field(default="", description="Email de tu cuenta de Foundry.")
     password: str = Field(default="", description="Contraseña (o déjala vacía y pega un token abajo).")
     token: str = Field(
-        default="", description="Alternativa: un JWT ya emitido. Si lo pones, se ignora email/contraseña."
+        default="",
+        description=(
+            "Alternativa: un token de acceso (fdy_…), de Tu cuenta › Tokens de acceso. Si lo pones, se "
+            "ignora email/contraseña."
+        ),
     )
     remember: bool = Field(
         default=False,
@@ -208,7 +212,8 @@ def _keyring_clear() -> None:
 
 # ── flujo de autenticación ───────────────────────────────────────────────────
 def _token_alive(token: str) -> bool:
-    """¿El JWT sigue vivo? Solo mira su `exp` (sin verificar la firma: eso lo hace el backend).
+    """¿Merece la pena probar este token? De un JWT se mira su `exp` (sin verificar la firma: eso lo
+    hace el backend). De un token de acceso (`fdy_…`, FV-10) solo el backend sabe si vale: se prueba.
 
     Con margen de 60 s para no usar un token que caduca a mitad de la petición. Un token que no
     se deja decodificar se da por muerto (mejor pedir login que reintentar a ciegas)."""
@@ -216,6 +221,8 @@ def _token_alive(token: str) -> bool:
     import json
     import time
 
+    if is_access_token(token):
+        return True
     try:
         payload_b64 = token.split(".")[1]
         payload = json.loads(base64.urlsafe_b64decode(payload_b64 + "=" * (-len(payload_b64) % 4)))
@@ -292,12 +299,15 @@ def _exigir_si(confirmacion: ElicitationResult[ConfirmForm]) -> None:
         raise FoundryError("Borrado cancelado: no se ha tocado nada.")
 
 
+_COMO_ENTRAR = "email + contraseña, o un token de acceso de Tu cuenta › Tokens de acceso."
+
 # Lo que se dice cuando el diálogo de login vuelve sin datos. No siempre lo canceló una persona: un
 # cliente sin pantalla (p. ej. `codex exec`) lo cancela solo, y «cancelada por el usuario» mandaba a
 # buscar a alguien que no existía (salió probando FNV-314).
 _LOGIN_CANCELADO = (
     "No se ha iniciado sesión: el diálogo se canceló o se rechazó. Si el cliente no tiene pantalla "
-    "(una ejecución automática, como `codex exec`), no puede mostrarlo: define FOUNDRY_TOKEN, o "
+    "(una ejecución automática, como `codex exec`), no puede mostrarlo: define FOUNDRY_TOKEN con un "
+    "token de Tu cuenta › Tokens de acceso, o "
     "entra una vez desde un cliente interactivo marcando «recordar»."
 )
 
@@ -307,8 +317,14 @@ _LOGIN_CANCELADO = (
 _SIN_DIALOGO = (
     "Este cliente no sabe abrir el diálogo de inicio de sesión. Entra una vez desde un cliente que "
     "sí lo abra (Claude Code o Codex) marcando «recordar»: el token queda en el gestor de "
-    "credenciales del sistema y este cliente lo usará. Para automatizar, define FOUNDRY_TOKEN, o "
-    "FOUNDRY_EMAIL y FOUNDRY_PASSWORD."
+    "credenciales del sistema y este cliente lo usará. O crea un token en Foundry, en Tu cuenta › "
+    "Tokens de acceso, y ponlo en FOUNDRY_TOKEN."
+)
+
+# Reintentar con el mismo token no arregla nada, y «no autenticado» no dice qué hacer (FV-10).
+_TOKEN_DEL_ENTORNO_MUERTO = (
+    "Foundry no acepta el token de FOUNDRY_TOKEN: se revocó, caducó o está mal copiado. Crea otro en "
+    "Tu cuenta › Tokens de acceso, ponlo en FOUNDRY_TOKEN y reinicia el cliente."
 )
 
 
@@ -331,6 +347,8 @@ async def _reauth(ctx: Ctx) -> str:
     cfg = load_config()
     client = _get_client()
     if cfg.env_token:
+        if client.token == cfg.env_token:  # es el que Foundry acaba de rechazar
+            raise FoundryError(_TOKEN_DEL_ENTORNO_MUERTO)
         return cfg.env_token
     if cfg.env_email and cfg.env_password:
         return await client.obtain_token(cfg.env_email, cfg.env_password)
@@ -350,7 +368,7 @@ async def _reauth(ctx: Ctx) -> str:
     # Interactivo: el cliente muestra el diálogo de login.
     try:
         result = await ctx.elicit(
-            message=f"Inicia sesión en Foundry ({cfg.api_base}): email + contraseña, o pega un token.",
+            message=f"Inicia sesión en Foundry ({cfg.api_base}): {_COMO_ENTRAR}",
             schema=LoginForm,
         )
     except Exception as e:  # cliente MCP sin soporte de elicitation
@@ -361,11 +379,13 @@ async def _reauth(ctx: Ctx) -> str:
 
 
 def _prepare(ctx: Ctx, agent_model: str = "") -> FoundryClient:
-    """Deja el cliente listo: fija `reauth` con el ctx actual y siembra el token del keyring."""
+    """Deja el cliente listo: fija `reauth` con el ctx actual y siembra el token, el del entorno antes
+    que el del keyring: quien define `FOUNDRY_TOKEN` espera entrar con ese."""
     client = _get_client()
     client.reauth = lambda: _reauth(ctx)
     if client.token is None:
-        client.token = _keyring_get()  # siembra optimista; si expiró, el 401 dispara reauth
+        # Siembra optimista; si expiró, el 401 dispara reauth.
+        client.token = load_config().env_token or _keyring_get()
     set_agent_identity(_agent_source(ctx), _resolve_agent_model(agent_model, ctx=ctx))
     return client
 
@@ -731,7 +751,7 @@ def _pedir_credenciales(ctx: Ctx) -> Elicit[LoginForm] | LoginForm:
         return LoginForm(email=cfg.env_email, password=cfg.env_password)
     if not _puede_preguntar(ctx):
         raise FoundryError(_SIN_DIALOGO)
-    pregunta = f"Inicia sesión en Foundry ({cfg.api_base}): email + contraseña, o pega un token."
+    pregunta = f"Inicia sesión en Foundry ({cfg.api_base}): {_COMO_ENTRAR}"
     return Elicit(pregunta, LoginForm)
 
 
@@ -2957,7 +2977,7 @@ async def _exigir_contenido(client: FoundryClient) -> None:
     try:
         consola = await client.console_me()
     except FoundryError as e:
-        if e.status == 403:
+        if e.status == 403 and not is_access_token(client.token):  # con uno, el motivo ya es claro
             motivo = "esta cuenta no tiene acceso a la Consola"
             raise FoundryError(_SOLO_CONTENIDO.format(motivo=motivo)) from e
         raise
@@ -3095,10 +3115,11 @@ async def list_novedades(ctx: Ctx) -> dict[str, Any]:
     retiradas, con su id, clase, las tarjetas que cuentan, fechas y el principio del texto. Míralas
     antes de escribir una. Las que no cuentan tarjetas solo las toca una persona, en la Consola.
     """
+    client = _prepare(ctx)
     try:
-        data = await _prepare(ctx).list_novedades()
+        data = await client.list_novedades()
     except FoundryError as e:
-        if e.status == 403:
+        if e.status == 403 and not is_access_token(client.token):  # con uno, el motivo ya es claro
             raise FoundryError(
                 "Las Novedades son de la Consola de Foundry, y esta cuenta no tiene acceso a ella."
             ) from e

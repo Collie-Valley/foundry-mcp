@@ -19,7 +19,7 @@ Agente IA  ──stdio──►  foundry-boards (este MCP)  ──HTTP + JWT─�
 ```
 
 No toca el backend de Foundry: habla el mismo contrato REST que usa la aplicación web y se
-autentica con **tu cuenta**. Los permisos los decide el servidor: lo que tu cuenta no puede hacer
+autentica con **tu cuenta**: con tu sesión o con un token de acceso. Los permisos los decide el servidor: lo que tu cuenta no puede hacer
 en la web, el agente tampoco puede hacerlo.
 
 ## Empezar en un minuto
@@ -76,7 +76,8 @@ FOUNDRY_TOOLSETS = "tableros,qa"
 
 - **No pongas la contraseña en este fichero.** Codex abre el diálogo de inicio de sesión (desde la
   0.2.1; antes lo cancelaba sin enseñarlo).
-  Para automatizar sin diálogo, define `FOUNDRY_TOKEN` en tu entorno y reenvíala con
+  Para entrar sin diálogo, define `FOUNDRY_TOKEN` en tu entorno con un
+  [token de acceso](#con-un-token-de-acceso) y reenvíala con
   `env_vars = ["FOUNDRY_TOKEN"]`, sin escribir su valor.
 - En una ejecución sin interfaz (`codex exec`), las herramientas que escriben fallan con *«MCP tool
   call requires approval, but approval policy is never»* hasta que las apruebes, por ejemplo con
@@ -125,7 +126,7 @@ Code y Codex, la primera vez se abre un diálogo para entrar con tu correo y tu 
 **OpenCode no abre ese diálogo**: la 1.18 no soporta *elicitation*. Entra una vez desde Claude Code o
 Codex marcando «recordar»: el token queda en el gestor de credenciales del sistema y OpenCode lo usa
 sin pedir nada, tampoco la contraseña. Si no tienes otro cliente, usa `FOUNDRY_TOKEN` como en el
-bloque de arriba.
+bloque de arriba, con un [token de acceso](#con-un-token-de-acceso).
 
 No hay que configurar ningún backend: por omisión habla con el Foundry público. Sin versión, `uvx`
 usa la última que tenga en caché; para fijar una, usa `foundry-boards-mcp@<versión>` en el comando.
@@ -152,7 +153,7 @@ cliente) o, si trabajas con una copia del código, en un `.env` en su raíz.
 | `FOUNDRY_AGENT_SOURCE` | Qué cliente firma lo que crea el agente. `auto` lo deduce de la sesión MCP; si tu cliente se anuncia con un nombre genérico, fíjalo (`codex`, `claude_code`, `opencode`, `gemini`…). |
 | `FOUNDRY_AGENT_MODEL` | El modelo que usa el agente, si es siempre el mismo. Lo que diga el cliente (Codex) o declare el agente en la sesión manda sobre esto. |
 | `FOUNDRY_TOOLSETS` | Qué grupos de herramientas exponer, separados por comas: `tableros` (tarjetas, hilo, gates, vínculos), `qa`, `areas` (montar un proyecto: el Área, su perfil de IA y sus repositorios), `sprints`, `columnas`, `adjuntos`, `notas`, `novedades`. Sin la variable, todos. `login`, `logout` y `whoami` van siempre. Úsalo en clientes que cargan todas las herramientas en el contexto (Codex, los de `mcpServers`): con solo `notas` la lista pesa unos 9 000 caracteres en vez de 50 000. Si tu cuenta no tiene la Consola, `novedades` no te sirve: déjalo fuera. |
-| `FOUNDRY_TOKEN`, o `FOUNDRY_EMAIL` + `FOUNDRY_PASSWORD` | Solo para automatización o para clientes sin diálogo: el MCP entra sin preguntar. Para uso normal, no los definas. |
+| `FOUNDRY_TOKEN`, o `FOUNDRY_EMAIL` + `FOUNDRY_PASSWORD` | El MCP entra sin preguntar. Mejor el token: se crea en Tu cuenta › Tokens de acceso y se revoca sin cambiar la contraseña. `FOUNDRY_TOKEN` manda sobre el token recordado. |
 
 ## Identidad del agente
 
@@ -195,15 +196,28 @@ token.
 - El **token** vive en memoria durante la sesión. Si marcas **«recordar»**, se guarda en el
   gestor de credenciales del sistema (Windows Credential Manager, macOS Keychain o Secret Service),
   nunca en un fichero.
-- El token dura **24 horas** y no se renueva solo. Al caducar, el MCP mira primero el gestor de
+- El token de la sesión dura **24 horas** y no se renueva solo. Al caducar, el MCP mira primero el gestor de
   credenciales: si otra ventana ya renovó la sesión, la reutiliza sin preguntar. Con varias
   ventanas abiertas, solo la primera pide entrar.
 - `login` cambia de cuenta; `logout` olvida el token, en memoria y en el sistema.
 
 El diálogo usa *elicitation* de MCP. Si tu cliente no la soporta (OpenCode 1.18), entra una vez
 desde otro que sí (Claude Code o Codex) marcando «recordar»: el token recordado lo usan todos los
-clientes de la máquina. Para automatizar, `FOUNDRY_TOKEN` o `FOUNDRY_EMAIL` + `FOUNDRY_PASSWORD`
-(ver [Configuración](#configuración)).
+clientes de la máquina. O usa un token de acceso.
+
+### Con un token de acceso
+
+Un token de acceso (`fdy_…`) entra sin diálogo y sin tu contraseña, y no caduca a las 24 horas.
+
+1. En Foundry, abre **Tu cuenta › Tokens de acceso** y crea uno. Eliges su nombre y cuándo caduca (90
+   días si no dices otra cosa). Se enseña **una sola vez**: cópialo.
+2. Guárdalo en la variable de entorno `FOUNDRY_TOKEN` de tu sistema y haz que el cliente la reenvíe,
+   sin escribir su valor en un fichero que vaya al repositorio. O pégalo en el diálogo de `login`
+   marcando «recordar»: queda en el gestor de credenciales.
+
+Vale lo mismo que tu cuenta en las Áreas y los tableros, y lo que se hace con él queda como hecho por
+una IA. No abre la Consola, así que **las Novedades se siguen llevando con tu sesión**. Si se te
+escapa, revócalo en el mismo sitio: deja de valer en la siguiente petición.
 
 **Protocolo.** El servidor habla la revisión **2026-07-28** de MCP (sin `initialize` ni sesión de
 protocolo) y también las anteriores, con las que conectan hoy Claude Code, Codex y OpenCode. En
